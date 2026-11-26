@@ -74,23 +74,34 @@ function headerColumns(lines: Box[][], hi: number): Col[] {
   return cols;
 }
 
+/**
+ * The table's heading line: an item heading next to a quantity heading, or (a price list or a
+ * quotation without quantities) next to a note / length, weight or price heading, so each cell is
+ * read on its own instead of the whole row as the item ("33X2.5MM 0.100 0.65 COMMERCIAL").
+ */
 function findHeader(lines: Box[][]) {
   for (let i = 0; i < lines.length; i++) {
     const texts = lines[i].map((b) => b.text.trim());
     const joined = texts.join(" ");
     const hasItem = texts.some((t) => ITEM_H.test(t)) || /\b(item\s*description|description|particulars)\b/i.test(joined);
     const hasQty = texts.some((t) => /^(qty|quantity|qnty|pcs|nos)\b/i.test(t));
-    if (hasItem && hasQty) return i;
+    // Headings carry no numbers: "Item description: weight 5 kg" is a line of text, not a header.
+    const hasOther = !/\d/.test(joined) && /\b(note|length|remarks?|wt|weight|rmb|cny|price|rate)\b/i.test(joined);
+    if (hasItem && (hasQty || hasOther)) return i;
   }
   return -1;
 }
 
+/** A table's columns, kept for the next page when the table goes on there without its headings. */
+export type TableColumns = { edges: number[]; count: number; itemCol: number; qtyCol: number; codeCol: number; noteCol: number; wtCol: number };
+
 /**
  * Turns the words of a page (from the PDF text or from OCR) into item lines. A table with an
  * item and a quantity heading is read column by column, so the quantity comes from the QTY
- * column (not from a price or an amount); other pages are read line by line.
+ * column (not from a price or an amount); other pages are read line by line. A page without
+ * headings after a table page (`carry`) is the same table going on: it is read with its columns.
  */
-export function boxesToCandidates(lines: Box[][]): { candidates: ImportCandidate[]; table: boolean } {
+export function boxesToCandidates(lines: Box[][], carry?: TableColumns): { candidates: ImportCandidate[]; table: boolean; columns?: TableColumns } {
   const byLine = () => {
     const candidates: ImportCandidate[] = [];
     for (const l of lines) {
@@ -100,41 +111,55 @@ export function boxesToCandidates(lines: Box[][]): { candidates: ImportCandidate
     return { candidates, table: false };
   };
   const hi = findHeader(lines);
-  if (hi < 0) return byLine();
+  if (hi < 0) return carry ? readRows(lines, carry, -Infinity, true) : byLine();
 
   const cols = headerColumns(lines, hi);
   const h = median(lines[hi].map(height)) || 10;
   const itemCol = cols.findIndex((c) => ITEM_H.test(c.title));
-  const qtyCol = cols.findIndex((c) => QTY_H.test(c.title));
-  const codeCol = cols.findIndex((c, i) => i !== itemCol && CODE_H.test(c.title));
-  const noteCol = cols.findIndex((c, i) => i !== itemCol && NOTE_H.test(c.title));
   if (itemCol < 0) return byLine();
+  const columns: TableColumns = {
+    count: cols.length,
+    itemCol,
+    qtyCol: cols.findIndex((c) => QTY_H.test(c.title)),
+    codeCol: cols.findIndex((c, i) => i !== itemCol && CODE_H.test(c.title)),
+    noteCol: cols.findIndex((c, i) => i !== itemCol && NOTE_H.test(c.title)),
+    wtCol: cols.findIndex((c, i) => i !== itemCol && /^(wt|weight)\b/i.test(c.title)),
+    // Column edges: halfway between headings, except around the item column. Item names are
+    // left-aligned under a heading that may be centred, so that column starts right after the
+    // column before it and reaches up to the next heading.
+    edges: cols.slice(0, -1).map((c, i) =>
+      i === itemCol ? cols[i + 1].x0 - 0.2 * h : i + 1 === itemCol ? c.x1 + 0.3 * h : (c.x1 + cols[i + 1].x0) / 2,
+    ),
+  };
+  const headerBottom = Math.max(...lines.filter((l) => Math.abs(cy(l) - cy(lines[hi])) <= 1.1 * h).flat().map((b) => b.y1));
+  return readRows(lines, columns, headerBottom, false);
+}
 
-  // Column edges: halfway between headings, except around the item column. Item names are
-  // left-aligned under a heading that may be centred, so that column starts right after the
-  // column before it and reaches up to the next heading.
-  const edges = cols.slice(0, -1).map((c, i) =>
-    i === itemCol ? cols[i + 1].x0 - 0.2 * h : i + 1 === itemCol ? c.x1 + 0.3 * h : (c.x1 + cols[i + 1].x0) / 2,
-  );
+/**
+ * The rows below `headerBottom`, cell by cell. On a page that goes on without headings only rows
+ * with a number in the item or quantity cell are items (not the letterhead or page footer).
+ */
+function readRows(lines: Box[][], columns: TableColumns, headerBottom: number, goesOn: boolean) {
+  const { edges, count, itemCol, qtyCol, codeCol, noteCol, wtCol } = columns;
   const colOf = (b: Box) => {
     const x = cx(b);
     let i = 0;
     while (i < edges.length && x > edges[i]) i++;
     return i;
   };
-
-  const headerBottom = Math.max(...lines.filter((l) => Math.abs(cy(l) - cy(lines[hi])) <= 1.1 * h).flat().map((b) => b.y1));
   const candidates: ImportCandidate[] = [];
   for (const line of lines) {
     if (cy(line) <= headerBottom) continue;
-    const cells: Box[][] = cols.map(() => []);
+    const cells: Box[][] = Array.from({ length: count }, () => []);
     for (const b of line) cells[colOf(b)].push(b);
     const text = (i: number) => (i < 0 ? "" : cells[i].map((b) => b.text).join(" ").trim());
     const item = text(itemCol);
     if (STOP.test(item) || STOP.test(line.map((b) => b.text).join(" "))) break;
     if (!item) continue;
     const qtyText = text(qtyCol);
+    if (goesOn && !/\d/.test(item) && !/\d/.test(qtyText)) continue;
     const qty = qtyCol >= 0 ? readNumber(qtyText) : null;
+    const weight = wtCol >= 0 ? readNumber(text(wtCol)) : null;
     const used = [itemCol, codeCol, noteCol].flatMap((i) => (i < 0 ? [] : cells[i]));
     candidates.push({
       text: [text(codeCol), item, text(noteCol)].filter(Boolean).join(" ").slice(0, 200),
@@ -142,11 +167,12 @@ export function boxesToCandidates(lines: Box[][]): { candidates: ImportCandidate
       code: text(codeCol) || undefined,
       note: text(noteCol) || undefined,
       qty,
+      ...(weight != null ? { weight } : {}),
       conf: used.length ? Math.min(...used.map((b) => b.conf)) : undefined,
       qtyConf: qtyCol >= 0 && cells[qtyCol].length ? Math.min(...cells[qtyCol].map((b) => b.conf)) : undefined,
       qtyFromColumn: qtyCol >= 0,
       tableRow: true,
     });
   }
-  return { candidates, table: true };
+  return { candidates, table: true, columns };
 }

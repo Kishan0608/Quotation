@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/dialog";
 import { cn } from "@/lib/cn";
+import { loadXlsx } from "@/lib/excel-load";
 import { detectCustomerColumns, mergeCustomerRows, parseCustomerWorkbook, type CustomerColumns, type CustomerField, type CustomerImportResult } from "@/lib/customers/excel-import";
 import { fmtQty } from "@/lib/format";
 import { fillGaps, workbookTops, type ColumnChoice } from "@/lib/import/sheet-columns";
@@ -93,8 +94,7 @@ export function CustomerImportDialog({ open, onClose }: { open: boolean; onClose
       const failed: string[] = [];
       for (const f of list) {
         try {
-          const workbook = new ExcelJS.Workbook();
-          await workbook.xlsx.load(await f.arrayBuffer());
+          const workbook = await loadXlsx(ExcelJS, await f.arrayBuffer());
           files.push({ name: f.name, workbook, result: parseCustomerWorkbook(workbook, detectCustomerColumns(workbook)), ai: false });
         } catch {
           failed.push(f.name);

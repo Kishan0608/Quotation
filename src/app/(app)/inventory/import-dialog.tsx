@@ -9,9 +9,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/dialog";
 import { cn } from "@/lib/cn";
+import { loadXlsx } from "@/lib/excel-load";
 import { fmtMoney, fmtQty, fmtWeight } from "@/lib/format";
 import { fillGaps, workbookTops, type ColumnChoice } from "@/lib/import/sheet-columns";
-import { detectInventoryColumns, parseInventoryWorkbook, type ImportResult, type ImportRow, type InventoryColumns, type InventoryField } from "@/lib/inventory/excel-import";
+import { detectInventoryColumns, parseInventoryWorkbook, visibleSheets, type ImportResult, type ImportRow, type InventoryColumns, type InventoryField } from "@/lib/inventory/excel-import";
 import { shipmentOrder } from "@/lib/inventory/shipment-order";
 import { importInventoryItems, readInventoryText, type TextImportRow } from "./actions";
 
@@ -28,6 +29,7 @@ function combineFiles(files: FileRead[]): FileImport {
   const many = files.length > 1;
   return {
     sheetName: many ? "" : files[0]?.result.sheetName ?? "",
+    sheets: many ? [] : (files[0]?.result.sheets ?? []),
     rows: files.flatMap((f) => f.result.rows.map((r) => (many ? { ...r, file: f.name.replace(/\.xlsx$/i, "") } : r))),
     issues: files.flatMap((f) => f.result.issues.map((i) => (many ? { ...i, message: `${f.name}: ${i.message}` } : i))),
     truncated: files.some((f) => f.result.truncated),
@@ -35,13 +37,16 @@ function combineFiles(files: FileRead[]): FileImport {
   };
 }
 
-/** The headings' columns with the AI's filling the gaps; null when the AI adds nothing usable. */
+/**
+ * Each sheet's heading columns with the AI's filling the gaps, plus sheets only the AI could read
+ * (an item column under another title); null when nothing has an item column.
+ */
 function withAi(wb: Workbook, aiList: ColumnChoice<InventoryField>[]) {
   const rules = detectInventoryColumns(wb);
-  const aiPick = aiList.find((a) => a.sheet === rules?.sheet) ?? aiList.find((a) => a.columns.description != null) ?? null;
-  const merged = fillGaps<InventoryField>(rules, aiPick) as InventoryColumns | null;
-  if (!merged || merged.columns.description == null) return null;
-  const found = (Object.keys(merged.columns) as InventoryField[]).some((f) => rules?.columns[f] == null || rules.sheet !== merged.sheet);
+  const merged: InventoryColumns[] = rules.map((r) => ({ ...r, ...fillGaps<InventoryField>(r, aiList.find((a) => a.sheet === r.sheet) ?? null)! }));
+  for (const a of aiList) if (a.columns.description != null && !rules.some((r) => r.sheet === a.sheet)) merged.push(a);
+  if (!merged.some((m) => m.columns.description != null)) return null;
+  const found = merged.length > rules.length || merged.some((m, i) => i < rules.length && Object.keys(m.columns).length > Object.keys(rules[i].columns).length);
   return { result: parseInventoryWorkbook(wb, merged), found };
 }
 
@@ -121,9 +126,8 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
       const failed: string[] = [];
       for (const f of list) {
         try {
-          const wb = new ExcelJS.Workbook();
-          await wb.xlsx.load(await f.arrayBuffer());
-          files.push({ name: f.name, workbook: wb, result: parseInventoryWorkbook(wb, detectInventoryColumns(wb)), ai: false });
+          const wb = await loadXlsx(ExcelJS, await f.arrayBuffer());
+          files.push({ name: f.name, workbook: wb, result: parseInventoryWorkbook(wb), ai: false });
         } catch {
           failed.push(f.name);
         }
@@ -136,9 +140,10 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
       setAiBusy(true);
       const checked = await Promise.all(
         files.map(async (f) => {
-          // The headings named the item, price and quantity columns: no AI request needed.
+          // Every sheet's headings named the item, price and quantity columns: no AI request needed.
           const rules = detectInventoryColumns(f.workbook);
-          if (rules?.columns.description && rules.columns.unit_price && rules.columns.stock_qty) return f;
+          const complete = rules.every((r) => r.columns.description && r.columns.unit_price && r.columns.stock_qty);
+          if (complete && rules.length === visibleSheets(f.workbook).length) return f;
           const ai = await suggestColumns("inventory", workbookTops(f.workbook));
           const better = ai.ok && ai.data ? withAi(f.workbook, ai.data as ColumnChoice<InventoryField>[]) : null;
           return better ? { ...f, result: better.result, ai: better.found } : f;
@@ -271,7 +276,13 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <FileSpreadsheet className="size-4 text-excel-700" />
             <span className="font-medium">{fileName}</span>
-            {result.sheetName ? <Badge>Sheet: {result.sheetName}</Badge> : null}
+            {result.sheets.length > 1 ? (
+              <span title={result.sheetName}>
+                <Badge>{result.sheets.length} sheets</Badge>
+              </span>
+            ) : result.sheetName ? (
+              <Badge>Sheet: {result.sheetName}</Badge>
+            ) : null}
             <Badge tone="green">
               <CheckCircle2 className="size-3" /> {result.rows.length} ready
             </Badge>
@@ -319,10 +330,11 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {result.rows.slice(0, 300).map(({ row, data, file }) => (
-                  <tr key={`${file ?? ""}-${row}`} className="hover:bg-slate-50">
+                {result.rows.slice(0, 300).map(({ row, data, file, sheet }) => (
+                  <tr key={`${file ?? ""}-${sheet ?? ""}-${row}`} className="hover:bg-slate-50">
                     <td className="num px-2 py-1.5 whitespace-nowrap text-slate-400">
                       {file ? `${file} · ` : ""}
+                      {sheet ? `${sheet} · ` : ""}
                       {row}
                     </td>
                     <td className="px-2 py-1.5 font-medium">{data.description}</td>

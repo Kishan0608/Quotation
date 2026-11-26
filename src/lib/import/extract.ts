@@ -1,7 +1,8 @@
 import "server-only";
-import { boxesToCandidates, groupLines, type Box } from "./layout";
+import { loadXlsx } from "../excel-load";
+import { boxesToCandidates, groupLines, type Box, type TableColumns } from "./layout";
 import { ocrImage } from "./ocr";
-import { parseLine, parseTable, type ImportCandidate } from "./parse-lines";
+import { parseLine, parseSheets, parseTable, type ImportCandidate } from "./parse-lines";
 
 export const IMPORT_MAX_BYTES = 10 * 1024 * 1024;
 export const IMPORT_MAX_ROWS = 300;
@@ -42,23 +43,28 @@ function splitCsv(line: string) {
   return out;
 }
 
-export async function excelRows(buf: Buffer) {
+/** The cell text of every visible sheet, row by row (hidden sheets are left out, as Excel hides them too). */
+export async function excelSheets(buf: Buffer): Promise<string[][][]> {
   const mod = (await import("exceljs")) as unknown as typeof import("exceljs") & { default?: typeof import("exceljs") };
   const ExcelJS = mod.default ?? mod;
-  const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(buf as unknown as ArrayBuffer);
-  const rows: string[][] = [];
-  wb.eachSheet((ws) => {
-    ws.eachRow({ includeEmpty: false }, (row) => {
-      const cells: string[] = [];
-      row.eachCell({ includeEmpty: true }, (cell, col) => {
-        cells[col - 1] = (cell.text ?? "").toString();
+  const wb = await loadXlsx(ExcelJS, buf as unknown as ArrayBuffer);
+  return wb.worksheets
+    .filter((ws) => ws.state !== "hidden" && ws.state !== "veryHidden")
+    .map((ws) => {
+      const rows: string[][] = [];
+      ws.eachRow({ includeEmpty: false }, (row) => {
+        const cells: string[] = [];
+        row.eachCell({ includeEmpty: true }, (cell, col) => {
+          cells[col - 1] = (cell.text ?? "").toString();
+        });
+        rows.push(Array.from(cells, (c) => c ?? ""));
       });
-      rows.push(Array.from(cells, (c) => c ?? ""));
+      return rows;
     });
-  });
-  return rows;
 }
+
+/** All visible sheets' rows one after another. */
+export const excelRows = async (buf: Buffer) => (await excelSheets(buf)).flat();
 
 type PdfDoc = Awaited<ReturnType<typeof import("unpdf").getDocumentProxy>>;
 
@@ -96,8 +102,9 @@ export async function extractCandidates(buf: Buffer, kind: ImportKind, judge: (c
   };
 
   if (kind === "excel") {
-    const rows = await excelRows(buf);
-    return { candidates: limit(parseTable(rows)), text: rows.map((r) => r.filter(Boolean).join("  ")).join("\n"), ocr: false };
+    // Each sheet is its own table: the sheets of one file may have their columns in other places.
+    const sheets = await excelSheets(buf);
+    return { candidates: limit(parseSheets(sheets)), text: sheets.flat().map((r) => r.filter(Boolean).join("  ")).join("\n"), ocr: false };
   }
   if (kind === "csv") {
     const rows = buf.toString("utf8").split(/\r?\n/).map(splitCsv);
@@ -123,7 +130,13 @@ export async function extractCandidates(buf: Buffer, kind: ImportKind, judge: (c
   const { getDocumentProxy, renderPageAsImage } = await import("unpdf");
   const pdf = await getDocumentProxy(new Uint8Array(buf));
   const pages = await pdfPages(pdf);
-  const candidates = pages.flatMap((lines) => boxesToCandidates(lines).candidates);
+  // A table that goes on over the next pages without its headings keeps the first page's columns.
+  let columns: TableColumns | undefined;
+  const candidates = pages.flatMap((lines) => {
+    const read = boxesToCandidates(lines, columns);
+    columns = read.columns;
+    return read.candidates;
+  });
   const text = pages.map((lines) => lines.map((l) => l.map((b) => b.text).join(" ")).join("\n")).join("\n\n");
   if (judge(candidates) > 0 || text.replace(/\s/g, "").length > 200) return { candidates: limit(candidates), text, ocr: false };
   if (options.ocr === false) return { candidates: [], text: "", ocr: true };

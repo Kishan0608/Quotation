@@ -156,6 +156,43 @@ function specLine(s: string): { text: string; note: string; centric: string } | 
   return { text, note, centric };
 }
 
+/** Words of an item-master description that only say the kind (the rest is material and ends: the note). */
+const KIND_WORDS = /^(REDUC(ING)?|RED|EQL|EQUAL|ECC(EN)?|ECCENTRIC|CONC?|CONCENTRIC|90|45|180|LR|SR|DEG)$/;
+
+/**
+ * An item described the way buyers' item masters print it: the kind, material and ends, then
+ * the size and schedule ("TEE REDUC BW A234WPB, 4X2" S40", "REDUCER ECCEN BW A234WPB, 2X1.5" S80",
+ * "ELBOW 45 BW A234WPB, 4" S80", "TEE EQUAL BW A234, 2" S40/80"), in the inventory's words:
+ * 4"X2"XSCH40 TEE, 2"X1.5"XSCH80 REDUCER (ECCENTRIC), 4"XSCH80 45°. BW A234WPB is the note.
+ */
+function describedLine(s: string): { text: string; note: string; centric: string } | null {
+  const t = s.toUpperCase().replace(/[”″]/g, '"').replace(/\s+/g, " ").trim();
+  const m = t.match(
+    /^(TEE|ELBOW|ELBO|ELL|REDUCER|RED|CAP)(?=\b|\d)(.*?)(\d+(?:\.\d+)?|\d+\/\d+)(?:\s*X\s*(\d+(?:\.\d+)?|\d+\/\d+))?\s*(?:"|IN\b|INCH\b)\s*(S\d{2,3}S?|SCH\s*\d{2,3}S?|STD|XXS|XS)(?:\s*\/\s*(S?\d{2,3}|XXS|XS|STD))?\b(.*)$/,
+  );
+  if (!m) return null;
+  const [, kind, middle, big, small, sch1, sch2, tail] = m;
+  const sch = specSchedule(sch1.replace(/\s+/g, ""));
+  if (!sch) return null;
+  const schSmall = sch2 ? specSchedule(/^\d/.test(sch2) ? `S${sch2}` : sch2) : null;
+  const words = middle.split(/[\s,]+/).filter(Boolean);
+  const has = (re: RegExp) => words.some((w) => re.test(w));
+  const two = schSmall && schSmall !== sch;
+  let text: string;
+  let centric = "";
+  if (/^(ELBOW|ELBO|ELL)$/.test(kind)) {
+    const angle = has(/^45$/) ? " 45°" : has(/^180$/) ? " 180°" : "";
+    text = `${big}"X${sch}${angle}${has(/^SR$/) ? " 1D" : ""}`;
+  } else if (kind === "CAP") text = `${big}"X${sch} CAP`;
+  else {
+    const name = kind === "TEE" ? "TEE" : "REDUCER";
+    if (name === "REDUCER") centric = has(/^ECC(EN)?$|^ECCENTRIC$/) ? "ECCENTRIC" : has(/^CONC?$|^CONCENTRIC$/) ? "CONCENTRIC" : "";
+    text = !small ? `${big}"X${sch} ${name}` : two ? `${big}"X${sch}X${small}"X${schSmall} ${name}` : `${big}"X${small}"X${sch} ${name}`;
+  }
+  const note = [...words.filter((w) => !KIND_WORDS.test(w)), ...tail.split(/[\s,]+/).filter(Boolean)].join(" ");
+  return { text, note, centric };
+}
+
 /**
  * A row holding two items side by side ("24"X20" STD CON | 24"X20" STD ECC"): one candidate per
  * item. When a photo garbled the second size but every character it could read agrees with the
@@ -500,7 +537,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       lastSerial = serial;
       source = parts.slice(1).join(" ");
     }
-    const spec = specLine(source);
+    const spec = specLine(source) ?? describedLine(source);
     const order = spec ? { text: spec.text, classNote: spec.note, centric: spec.centric } : orderText(source);
     // Only a line with a size is an item (the letterhead repeated on every page is not).
     const sized = /\d\s*"|\d\s*X\s*\d|\d\s*MM\b/i.test(order.text);
@@ -618,6 +655,19 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       return out;
     };
     let itemIssues = issuesOf(keep, true);
+
+    // Several versions fit equally (another length): the weight the file gives picks the one that
+    // weighs that (165X4.75MM at 5.100 kg is the 440MM one, not Standard at 6.200). Only when
+    // exactly one of them does; otherwise the user still picks.
+    if (itemIssues.includes("similar") && c.weight != null) {
+      const w = c.weight;
+      const tied = keep.filter((m) => m.score >= keep[0].score - 0.01);
+      const weighs = tied.filter((m) => m.item.weight_kg != null && Math.abs(Number(m.item.weight_kg) - w) <= Math.max(0.001, w * 0.005));
+      if (weighs.length === 1) {
+        keep = [weighs[0], ...keep.filter((m) => m !== weighs[0])];
+        itemIssues = issuesOf(keep, false);
+      }
+    }
 
     // Another size, or another kind of fitting (a TEE for a plain line): offer the inventory items
     // of the same nominal pipe size first, the closest first (73 X 2.5MM -> 76X2.5MM, 76X3MM;

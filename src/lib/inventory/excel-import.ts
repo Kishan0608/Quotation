@@ -4,10 +4,13 @@ import type { ColumnChoice } from "../import/sheet-columns";
 import { cleanActualWeight, cleanNote, cleanSupplierText } from "./clean-text";
 import { inventoryItemSchema, MAX_IMPORT_ROWS, type InventoryInput } from "./schema";
 
-export type ImportRow = { row: number; data: InventoryInput };
+/** `sheet` is set when the rows come from several sheets of one file. */
+export type ImportRow = { row: number; data: InventoryInput; sheet?: string };
 export type ImportIssue = { row: number; message: string };
 export type ImportResult = {
   sheetName: string;
+  /** Every sheet read (a workbook can hold items on many sheets). */
+  sheets: string[];
   rows: ImportRow[];
   issues: ImportIssue[];
   truncated: boolean;
@@ -37,7 +40,8 @@ type Field = "item_no" | "description" | "weight_kg" | "unit_price" | "stock_qty
 const HEADER_RULES: [Field, RegExp][] = [
   // Item numbers are not imported; the column is only recognised so it isn't read as anything else.
   ["item_no", /^(items?\s*no\.?|item\s*code|code|sku|part\s*no\.?)$/i],
-  ["description", /^(items?|description|item\s*name|product|size|specification)$/i],
+  // "Particulars" is how Indian price lists title it (2026-6-4 GROUP WISE ITEM.xlsx).
+  ["description", /^(items?|description|item\s*name|item\s*description|particulars?|product|size|specification)$/i],
   ["weight_kg", /^(wt|weight)(\s*(in)?\s*kgs?)?(\s*\/\s*pcs?)?$|^unit\s*w(eigh)?t/i],
   // "QTY /PCS" is a quantity, not a price per piece.
   ["unit_price", /^(rm[bp]|cny|price|rate|unit\s*price)(\s*\/\s*pcs?)?$|^(?!qty|quantity).*\/\s*pcs$/i],
@@ -92,16 +96,20 @@ function findHeader(ws: Worksheet) {
   return null;
 }
 
+/** The sheets a person sees (hidden ones are left out, as Excel hides them too) that hold something. */
+export const visibleSheets = (workbook: Workbook) => workbook.worksheets.filter((ws) => ws.state !== "hidden" && ws.state !== "veryHidden" && ws.rowCount > 0);
+
 /**
- * The columns of the first worksheet with an "ITEMS"/"Description" header (like the supplier
- * loading plan): ITEMS, WT IN KGS, RMB/PCS, QTY, Actual Weight, NOTE (or LENGTH). Most sheets
- * write the actual weight without a header in the column after TOTAL (two columns after LOADING
+ * The columns of every visible worksheet with an "ITEMS" / "Description" / "Particulars" header
+ * (like the supplier loading plan): ITEMS, WT IN KGS, RMB/PCS, QTY, Actual Weight, NOTE (or
+ * LENGTH). Each sheet has its own header, so the sheets of one file may differ. Most sheets write
+ * the actual weight without a header in the column after TOTAL (two columns after LOADING
  * CHARGES when TOTAL has no header either). Item numbers and loading charges are not read.
  */
-export function detectInventoryColumns(workbook: Workbook): InventoryColumns | null {
-  for (const ws of workbook.worksheets) {
+export function detectInventoryColumns(workbook: Workbook): InventoryColumns[] {
+  return visibleSheets(workbook).flatMap((ws): InventoryColumns[] => {
     const header = findHeader(ws);
-    if (!header) continue;
+    if (!header) return [];
     const unlabeledActual = header.columns.has("actual_weight")
       ? undefined
       : header.columns.has("total")
@@ -114,22 +122,24 @@ export function detectInventoryColumns(workbook: Workbook): InventoryColumns | n
       const c = field === "actual_weight" ? (header.columns.get("actual_weight") ?? unlabeledActual) : header.columns.get(field);
       if (c != null) columns[field] = c;
     }
-    return { sheet: ws.name, headerRow: header.headerRow, columns, actualUnlabeled: unlabeledActual != null };
-  }
-  return null;
+    return [{ sheet: ws.name, headerRow: header.headerRow, columns, actualUnlabeled: unlabeledActual != null }];
+  });
 }
 
 /**
  * Turns every row of the chosen columns (default: what the headers say) into a validated
- * inventory item.
+ * inventory item, sheet after sheet.
  */
-export function parseInventoryWorkbook(workbook: Workbook, choice?: InventoryColumns | null): ImportResult {
-  const chosen = choice ?? detectInventoryColumns(workbook);
-  const ws = chosen?.columns.description != null ? workbook.getWorksheet(chosen.sheet) : undefined;
-  if (chosen && ws) {
-    const rows: ImportRow[] = [];
-    const issues: ImportIssue[] = [];
-    let truncated = false;
+export function parseInventoryWorkbook(workbook: Workbook, choices?: InventoryColumns[] | null): ImportResult {
+  const sheets = (choices ?? detectInventoryColumns(workbook)).filter((c) => c.columns.description != null && workbook.getWorksheet(c.sheet));
+  if (!sheets.length)
+    return { sheetName: "", sheets: [], rows: [], issues: [{ row: 0, message: "No sheet with an ITEMS / Description / Particulars header was found." }], truncated: false, columns: null };
+  const many = sheets.length > 1;
+  const rows: ImportRow[] = [];
+  const issues: ImportIssue[] = [];
+  let truncated = false;
+  for (const chosen of sheets) {
+    const ws = workbook.getWorksheet(chosen.sheet)!;
     const actualIsUnlabeled = Boolean(chosen.actualUnlabeled);
 
     for (let r = chosen.headerRow + 1; r <= ws.rowCount; r++) {
@@ -168,11 +178,11 @@ export function parseInventoryWorkbook(workbook: Workbook, choice?: InventoryCol
       };
 
       const result = inventoryItemSchema.safeParse(candidate);
-      if (result.success) rows.push({ row: r, data: result.data });
-      else issues.push({ row: r, message: result.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+      const message = () => result.error!.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+      if (result.success) rows.push({ row: r, data: result.data, ...(many ? { sheet: ws.name } : {}) });
+      else issues.push({ row: r, message: many ? `${ws.name}: ${message()}` : message() });
     }
-
-    return { sheetName: ws.name, rows, issues, truncated, columns: chosen };
+    if (truncated) break;
   }
-  return { sheetName: "", rows: [], issues: [{ row: 0, message: "No sheet with an ITEMS / Description header was found." }], truncated: false, columns: null };
+  return { sheetName: sheets.map((c) => c.sheet).join(", "), sheets: sheets.map((c) => c.sheet), rows, issues, truncated, columns: sheets[0] };
 }

@@ -10,6 +10,35 @@ const CODE = /^[A-Z]{3}$/;
 export const dynamic = "force-dynamic";
 const NO_CACHE = { cache: "no-store" } as const;
 
+/**
+ * XE.com's rate, through XE's licensed Currency Data API (reading the xe.com converter pages
+ * automatically is against XE's terms). Needs XE_API_KEY (developers.xe.com, Bearer key
+ * "xecd_prod_..."); without it this source is skipped. XE's free trial and Core plan update once
+ * a day, so a rate is kept for 15 minutes to stay well inside the monthly request allowance.
+ */
+const xeCache = new Map<string, { fx: FxRate; until: number }>();
+async function fromXe(from: string, to: string): Promise<FxRate | null> {
+  const key = process.env.XE_API_KEY?.trim();
+  if (!key) return null;
+  const cached = xeCache.get(`${from}${to}`);
+  if (cached && cached.until > Date.now()) return cached.fx;
+  const res = await fetch(`https://xecdapi.xe.com/v1/convert_from.json/?from=${from}&to=${to}&amount=1`, {
+    headers: { Authorization: `Bearer ${key}` },
+    ...NO_CACHE,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    console.error(`[fx] XE answered ${res.status}`);
+    return null;
+  }
+  const json = (await res.json()) as { timestamp?: string; to?: { quotecurrency?: string; mid?: number }[] };
+  const mid = json.to?.find((t) => t.quotecurrency === to)?.mid;
+  if (typeof mid !== "number" || !(mid > 0)) return null;
+  const fx: FxRate = { from, to, rate: mid, asOf: json.timestamp ?? new Date().toISOString(), source: "XE.com" };
+  xeCache.set(`${from}${to}`, { fx, until: Date.now() + 15 * 60_000 });
+  return fx;
+}
+
 /** Live market quote (updates during the day, same feed type as Google's converter). */
 async function fromYahoo(from: string, to: string): Promise<FxRate | null> {
   // Yahoo has two identical hosts; try the second before falling back to a daily rate.
@@ -62,7 +91,8 @@ export async function GET(request: NextRequest) {
   if (!CODE.test(from) || !CODE.test(to)) return NextResponse.json({ error: "Use 3-letter currency codes." }, { status: 400 });
   if (from === to) return NextResponse.json({ from, to, rate: 1, asOf: new Date().toISOString(), source: "same currency" } satisfies FxRate);
 
-  for (const source of [fromYahoo, fromOpenErApi, fromFrankfurter]) {
+  // XE.com first when its key is set up; the others only when XE isn't set up or doesn't answer.
+  for (const source of [fromXe, fromYahoo, fromOpenErApi, fromFrankfurter]) {
     try {
       const fx = await source(from, to);
       if (fx) return NextResponse.json(fx, { headers: { "Cache-Control": "no-store" } });

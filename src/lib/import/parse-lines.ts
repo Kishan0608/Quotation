@@ -7,6 +7,8 @@ export type ImportCandidate = {
   code?: string;
   note?: string;
   qty: number | null;
+  /** The weight per piece a table gives (WT IN KGS): picks between versions of an item that differ in length. */
+  weight?: number;
   /** How sure the reader (OCR) was of the item text / the quantity, 0-100 (absent = typed text). */
   conf?: number;
   qtyConf?: number;
@@ -71,6 +73,10 @@ const ITEM_HEAD = /^(items?|item\s*name|description|item\s*description|particula
 const CODE_HEAD = /^(items?\s*no\.?|item\s*code|code|item\s*#|sku)$/i;
 const QTY_HEAD = /^(qty\.?|quantity|qty\s*\/?\s*pcs|pcs|nos\.?|no\.?\s*of\s*pcs)$/i;
 const NOTE_HEAD = /^(note|length|size\s*note|note\s*\/\s*length|remarks?)$/i;
+const WT_HEAD = /^(wt|weight)\b/i;
+
+/** Every sheet of a workbook read as its own table, each with its own header row and columns. */
+export const parseSheets = (sheets: string[][][]) => sheets.flatMap((rows) => parseTable(rows));
 
 /**
  * Reads table rows (Excel / CSV): uses the header row when it names the item and quantity
@@ -83,6 +89,7 @@ export function parseTable(rows: string[][]): ImportCandidate[] {
   let qtyCol = -1;
   let codeCol = -1;
   let noteCol = -1;
+  let wtCol = -1;
   for (let r = 0; r < Math.min(rows.length, 20) && header < 0; r++) {
     const cells = rows[r].map(clean);
     const i = cells.findIndex((c) => ITEM_HEAD.test(c));
@@ -92,6 +99,7 @@ export function parseTable(rows: string[][]): ImportCandidate[] {
     qtyCol = cells.findIndex((c) => QTY_HEAD.test(c));
     codeCol = cells.findIndex((c, k) => k !== i && CODE_HEAD.test(c));
     noteCol = cells.findIndex((c, k) => k !== i && NOTE_HEAD.test(c));
+    wtCol = cells.findIndex((c, k) => k !== i && WT_HEAD.test(c));
   }
   const out: ImportCandidate[] = [];
   if (header < 0) {
@@ -108,7 +116,8 @@ export function parseTable(rows: string[][]): ImportCandidate[] {
     const note = noteCol >= 0 ? clean(row[noteCol]) : "";
     const text = [code, item, note].filter(Boolean).join(" ");
     const qty = qtyCol >= 0 ? readNumber(clean(row[qtyCol])) : null;
-    out.push({ text: text.slice(0, 200), name: item, code: code || undefined, note: note || undefined, qty, qtyFromColumn: qtyCol >= 0, tableRow: true });
+    const weight = wtCol >= 0 ? readNumber(clean(row[wtCol])) : null;
+    out.push({ text: text.slice(0, 200), name: item, code: code || undefined, note: note || undefined, qty, ...(weight != null ? { weight } : {}), qtyFromColumn: qtyCol >= 0, tableRow: true });
   }
   return out;
 }
