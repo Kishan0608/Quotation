@@ -45,6 +45,8 @@ import type { CellFmt } from "@/lib/quotation/types";
 
 type Props = {
   readOnly: boolean;
+  /** Formats can't be changed here (cut, copy and paste still work). */
+  formatReadOnly?: boolean;
   /** Format of the active cell (drives the pressed buttons and the font boxes). */
   fmt: CellFmt;
   painterOn: boolean;
@@ -62,6 +64,8 @@ type Props = {
   /** Leading group (undo/redo) and trailing groups (rows/columns). */
   before?: ReactNode;
   after?: ReactNode;
+  /** Pushed to the right end of the ribbon (the loading's Consignee and Invoice no.). */
+  end?: ReactNode;
 };
 
 type DropId = "underline" | "border" | "fill" | "color" | "orient" | "merge";
@@ -94,7 +98,8 @@ const MERGE_OPTIONS: { mode: MergeMode; label: string }[] = [
 
 /** Excel's Home ribbon: Clipboard, Font and Alignment groups. */
 export function SheetRibbon(p: Props) {
-  const { fmt, readOnly } = p;
+  const { fmt } = p;
+  const readOnly = p.readOnly || Boolean(p.formatReadOnly);
   const [open, setOpen] = useState<DropId | null>(null);
   const [lastBorder, setLastBorder] = useState<BorderPreset>("bottom");
   // Colours picked in this session; the main Fill / Font Color button re-applies them.
@@ -137,6 +142,8 @@ export function SheetRibbon(p: Props) {
   };
   const toggle = (id: DropId) => setOpen((o) => (o === id ? null : id));
   const font = fmt.font ?? DEFAULT_FONT;
+  // A font the cell has that isn't on the list (Century Gothic on a loading file) is shown too.
+  const fontList: readonly string[] = (FONTS as readonly string[]).includes(font) ? FONTS : [font, ...FONTS];
   const size = fmt.size ?? DEFAULT_SIZE;
 
   const applySize = () => {
@@ -154,12 +161,12 @@ export function SheetRibbon(p: Props) {
       {/* Clipboard */}
       <RibbonGroup label="Clipboard">
         <div className="flex h-full items-start gap-1">
-          <button type="button" onMouseDown={keep} onClick={p.onPaste} disabled={readOnly} title="Paste (Ctrl+V)" className={cn(btn, "h-[58px] w-12 flex-col gap-0.5 px-1")}>
+          <button type="button" onMouseDown={keep} onClick={p.onPaste} disabled={p.readOnly} title="Paste (Ctrl+V)" className={cn(btn, "h-[58px] w-12 flex-col gap-0.5 px-1")}>
             <ClipboardPaste className="size-7 text-[#5f6368]" strokeWidth={1.4} />
             <span>Paste</span>
           </button>
           <div className="flex flex-col gap-px">
-            <SmallBtn onClick={p.onCut} disabled={readOnly} title="Cut (Ctrl+X)" icon={<Scissors className="size-3.5" />} label="Cut" />
+            <SmallBtn onClick={p.onCut} disabled={p.readOnly} title="Cut (Ctrl+X)" icon={<Scissors className="size-3.5" />} label="Cut" />
             <SmallBtn onClick={p.onCopy} title="Copy (Ctrl+C)" icon={<Copy className="size-3.5" />} label="Copy" />
             <SmallBtn
               onClick={p.onPainter}
@@ -179,7 +186,7 @@ export function SheetRibbon(p: Props) {
           <div className="flex items-center gap-1">
             <select
               aria-label="Font"
-              value={FONTS.includes(font as (typeof FONTS)[number]) ? font : DEFAULT_FONT}
+              value={font}
               disabled={readOnly}
               onChange={(e) => {
                 p.onFormat({ font: e.target.value === DEFAULT_FONT ? undefined : e.target.value });
@@ -188,7 +195,7 @@ export function SheetRibbon(p: Props) {
               className="h-6 w-36 rounded-sm border border-[#c8c8c8] bg-white px-1 text-[12px] outline-none focus:border-[#217346] disabled:opacity-50"
               style={{ fontFamily: `"${font}"` }}
             >
-              {FONTS.map((f) => (
+              {fontList.map((f) => (
                 <option key={f} value={f} style={{ fontFamily: `"${f}"` }}>
                   {f}
                 </option>
@@ -370,6 +377,7 @@ export function SheetRibbon(p: Props) {
       </RibbonGroup>
 
       {p.after}
+      {p.end ? <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-2 self-center pr-3 pb-1 pl-3 xl:gap-2.5 xl:pl-4">{p.end}</div> : null}
     </div>
   );
 }

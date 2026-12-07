@@ -84,6 +84,11 @@ describe("conflict", () => {
     // A wall in mm against a schedule: within 0.1 mm the same wall, beyond it another.
     assert.match(conflict(asked("1’’ B/2.5 MM (MS ELBOW)", { size_inch: "1" }), item('1"XSCH40', "Standard")) ?? "", /wall/);
     assert.equal(conflict(asked('1 1/4" X 3.5MM', { size_inch: "1 1/4" }), item('11/4"XSCH40', "Standard")), null);
+    // A B / C class line with no wall (1.5" under a "B class" heading) is never a schedule item;
+    // one that writes its wall is judged by that wall.
+    assert.match(conflict(asked('1.5"', { size_inch: "1 1/2", note: "B CLASS" }), item('11/2"XSCH40', "Standard")) ?? "", /class/);
+    assert.equal(conflict(asked('1.5"', { size_inch: "1 1/2", note: "B CLASS" }), item("48X2.5MM", "115MM")), null);
+    assert.equal(conflict(asked('1 1/4" X 3.5MM ISS C CLASS', { size_inch: "1 1/4" }), item('11/4"XSCH40', "Standard")), null);
     // A reducer's STD comes after its second size: above 10" it is not SCH40.
     assert.match(conflict(asked("14’’ X 12’’ SL/40 (MS REDUCER CONCENTRIC)", { size_inch: "14", length: "CONCENTRIC" }), item('14"X12"XSTD REDUCER', "CONCENTRIC")) ?? "", /wall/);
     assert.equal(conflict(asked("8’’ X 4’’ SL/40 (MS REDUCER CONCENTRIC)", { size_inch: "8", length: "CONCENTRIC" }), item('8"X4"XSCH40 REDUCER', "CONCENTRIC")), null);

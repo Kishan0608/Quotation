@@ -25,7 +25,7 @@ export async function GET(request: NextRequest) {
   // The supplier loading plan's columns (without item numbers and loading charges).
   const headers = [
     ["ITEMS", 40], ["WT IN KGS", 11], [`${currency}/PCS`, 12], ["QTY", 10],
-    ["TOTAL KG", 12], ["AMOUNT", 14], ["ACTUAL WEIGHT", 22], ["NOTE / LENGTH", 22],
+    ["TOTAL KG", 12], ["AMOUNT", 14], ["ACTUAL THICKNESS", 22], ["NOTE / LENGTH", 22],
   ] as const;
   ws.columns = headers.map(([, width]) => ({ width }));
 

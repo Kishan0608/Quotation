@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { authorize } from "@/lib/auth/dal";
 
-const TABLES = { inventory: "inventory_items", customers: "customers", quotations: "quotations" } as const;
+const TABLES = { inventory: "inventory_items", customers: "customers", quotations: "quotations", loadings: "loadings" } as const;
 type TableKey = keyof typeof TABLES;
 
 /**

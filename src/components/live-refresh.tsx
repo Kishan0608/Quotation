@@ -10,7 +10,7 @@ const EVERY_MS = 10_000;
  * shown again) it asks whether the listed tables changed - here or on another PC - and reloads
  * the page's data when they did. Nothing is shown.
  */
-export function LiveRefresh({ tables }: { tables: ("inventory" | "customers" | "quotations")[] }) {
+export function LiveRefresh({ tables }: { tables: ("inventory" | "customers" | "quotations" | "loadings")[] }) {
   const router = useRouter();
   const key = tables.join(",");
 

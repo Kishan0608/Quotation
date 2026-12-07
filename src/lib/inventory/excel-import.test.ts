@@ -50,3 +50,16 @@ describe("inventory Excel with several sheets", () => {
     assert.deepEqual(r.rows.map((x) => [x.sheet, x.data.description, x.data.stock_qty]), [[undefined, "114X3.5MM", 100]]);
   });
 });
+
+describe("the actual thickness column (renamed from Actual Weight, 2026-12-05)", () => {
+  it("is read under either title: the app's own download says ACTUAL THICKNESS, older files Actual Weight", () => {
+    for (const title of ["ACTUAL THICKNESS", "Actual Weight", "Actual Wt"]) {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet("Sheet1");
+      ws.addRow(["ITEMS", "WT IN KGS", "RMB/PCS", "QTY", title, "NOTE"]);
+      ws.addRow(["165X4.75MM", 5.1, 18.7, 10, "4.4-4.6MM", "440MM"]);
+      const r = parseInventoryWorkbook(wb);
+      assert.equal(r.rows[0]?.data.actual_weight, "4.4-4.6MM", title);
+    }
+  });
+});

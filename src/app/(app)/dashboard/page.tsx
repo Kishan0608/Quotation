@@ -41,9 +41,9 @@ function Stat({ icon, label, value, hint, tone = "brand" }: { icon: ReactNode; l
 }
 
 export default async function DashboardPage() {
-  const user = await requireUser();
   const supabase = await createClient();
-  const [summaryRes, recentRes, companyRes] = await Promise.all([
+  const [user, summaryRes, recentRes, companyRes] = await Promise.all([
+    requireUser(),
     supabase.rpc("dashboard_summary"),
     supabase.from("quotations").select("id, quote_no, customer_name, quote_date, status, currency, grand_total").order("created_at", { ascending: false }).limit(6),
     supabase.from("company_settings").select("company_name, base_currency, address").maybeSingle(),
@@ -65,7 +65,7 @@ export default async function DashboardPage() {
             <ButtonLink href="/inventory" variant="outline">
               <Boxes /> Inventory
             </ButtonLink>
-            <ButtonLink href="/quotations/new">
+            <ButtonLink href="/quotations/new" data-shortcut="n" aria-keyshortcuts="N">
               <FilePlus2 /> New quotation
             </ButtonLink>
           </>

@@ -57,8 +57,8 @@ Each inventory line is: n|NPS|item name|note. n is the inventory number. NPS is 
 - A wall in mm and a schedule are the same when the wall in the size table agrees; an OD in mm and an inch size are the same NPS when the size table says so (73 or 76 mm = 2 1/2", 88 or 89 = 3", 165 or 168 = 6").
 
 HOW CUSTOMERS WRITE THE SAME THINGS
-- Size: 2", 2 IN, 2 INCH, 2'', 1.1/2", 1-1/2", 1.5", NB / DN / nominal bore in mm (500NB = DN500 = 20"; 25NB = 1"), or the OD in mm.
-- Wall: SCH40, SCH 40, S40, S/40, SL/40, 40; STD (= SCH40 up to 10"), XS (= SCH80 up to 8"), XXS; a wall in mm ("X 6MM", "6 THK"). "B/2.5 MM" = a 2.5 mm wall in B class ("B CLASS" is a note).
+- Size: 2", 2 IN, 2 INCH, 2'', 1.1/2", 1-1/2", 1.5" (= 1 1/2" = the 48 mm pipe), NB / DN / nominal bore in mm (500NB = DN500 = 20"; 25NB = 1"), or the OD in mm. A size in mm with no wall under a heading that gives the wall or kind ("Ellbow Seamless S.40" then "40mm", "100mm", "350mm") is the nominal bore from the DN column: 40mm = 1 1/2", 100mm = 4", 350mm = 14" - not an OD (100mm is not 3 1/2"). An OD with a wall ("76x4", "89x3.5") is in mm even without "mm".
+- Wall: SCH40, SCH 40, S40, S.40, S/40, SL/40, 40; STD (= SCH40 up to 10"), XS (= SCH80 up to 8"), XXS; a wall in mm ("X 6MM", "6 THK"). "B/2.5 MM" = a 2.5 mm wall in B class ("B CLASS" is a note). B CLASS / C CLASS with no wall written (a "B class" heading over "1.5"") is a pipe with a wall in mm, never a schedule item: B = the thinnest mm wall of that size, C = the thickest.
 - Elbow: ELBOW, ELBO, ELL, 90D, 90 DEG; LR long radius is the usual; SR short radius = 1D. U bend / return bend = 180°.
 - Reducer: RED, REDUCER; CON / CONC = CONCENTRIC, ECC = ECCENTRIC.
 - Flange: WN / WNRF / weld neck, SO / slip on, BL / blind; RF raised face, FF flat face, RTJ = RJ = ring type joint; class 150 = 150# = 150 LB = CL150.
@@ -91,7 +91,11 @@ export function systemInstruction(catalog: Catalog): string {
 export const CHUNK_LINES = 60;
 
 /** A line that heads a block ("MS ELBOW", "REDUCER CONCENTRIC"): words only, no size. */
-const isHeading = (l: string) => !/\d/.test(l) && /[a-z]{3}/i.test(l) && l.split(/\s+/).length <= 6;
+// A schedule in it is still a heading: "Ellbow Seamless S.40", "sch40 tee".
+const isHeading = (l: string) => {
+  const words = l.replace(/\bS(?:CH|L)?\s*[-./]?\s*\d{2,3}S?\b/gi, " ");
+  return !/\d/.test(words) && /[a-z]{3}/i.test(words) && l.split(/\s+/).length <= 6;
+};
 
 /**
  * Lines the standard reader already read from a text document but could not match for sure, one

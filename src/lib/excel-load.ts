@@ -1,18 +1,27 @@
 import type { Workbook } from "exceljs";
 
+const isLegacyOle = (data: ArrayBuffer) => {
+  const b = new Uint8Array(data, 0, Math.min(4, data.byteLength));
+  return b.length >= 4 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0;
+};
+
 /**
- * An .xlsx made readable for ExcelJS, for the import (which needs the cells, not the pictures).
+ * An .xlsx / .xlsm made readable for ExcelJS, for the import (which needs the cells, not the pictures/macros).
  * Some tools write files ExcelJS fails on ("Cannot read properties of undefined (reading
  * 'anchors')", seen in 11112.xlsx): pictures without the usual "xdr:" prefix, which it reads as
  * nothing, and absolute links between the parts ("/xl/drawings/drawing1.xml"). So the pictures
- * are dropped and the links made relative, the way Excel writes them.
+ * and VBA macros are dropped and the links made relative, the way Excel writes them.
  */
 export async function repairXlsx(data: ArrayBuffer): Promise<ArrayBuffer> {
   const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(data);
   for (const name of Object.keys(zip.files)) {
-    if (/^xl\/drawings\//.test(name)) zip.remove(name);
-    else if (/^xl\/worksheets\/[^/]+\.xml$/.test(name)) {
+    if (/^xl\/drawings\//.test(name) || /^xl\/vbaProject\.bin$/i.test(name)) zip.remove(name);
+    else if (name === "[Content_Types].xml") {
+      const xml = await zip.file(name)!.async("string");
+      const fixed = xml.replace(/application\/vnd\.ms-excel\.sheet\.macroEnabled\.main\+xml/g, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml");
+      if (fixed !== xml) zip.file(name, fixed);
+    } else if (/^xl\/worksheets\/[^/]+\.xml$/.test(name)) {
       const xml = await zip.file(name)!.async("string");
       const fixed = xml.replace(/<(\w+:)?drawing\b[^>]*\/>/g, "");
       if (fixed !== xml) zip.file(name, fixed);
@@ -34,10 +43,15 @@ export async function repairXlsx(data: ArrayBuffer): Promise<ArrayBuffer> {
 }
 
 /**
- * Reads an .xlsx with ExcelJS; a file it can't open as it is gets its links repaired and is read
- * again into a fresh workbook (the failed read may have left half a workbook behind).
+ * Reads an .xlsx / .xlsm / .xls workbook into ExcelJS. Legacy binary Excel 97-2003 (.xls, OLE2)
+ * workbooks are read natively via `readLegacyXls`; .xlsx / .xlsm files whose drawings/macros trip
+ * ExcelJS get repaired and retried.
  */
 export async function loadXlsx(ExcelJS: { Workbook: new () => Workbook }, data: ArrayBuffer): Promise<Workbook> {
+  if (isLegacyOle(data)) {
+    const { readLegacyXls } = await import("./xls-read");
+    return readLegacyXls(ExcelJS, data);
+  }
   const wb = new ExcelJS.Workbook();
   try {
     await wb.xlsx.load(data);

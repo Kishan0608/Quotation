@@ -25,7 +25,7 @@ const INVENTORY_FIELDS: { field: InventoryField; label: string }[] = [
   { field: "weight_kg", label: "WT in kgs" },
   { field: "unit_price", label: "RMB/PCS" },
   { field: "stock_qty", label: "QTY" },
-  { field: "actual_weight", label: "Actual weight" },
+  { field: "actual_weight", label: "Actual thickness" },
   { field: "note", label: "Note / Length" },
 ];
 /**
@@ -48,7 +48,8 @@ const HEADER_RULES: [Field, RegExp][] = [
   ["stock_qty", /^(qty|quantity|stock|pcs|nos)(\s*\/\s*pcs)?$/i],
   // Loading charges are not imported; the column only helps find the unlabeled actual weight.
   ["loading", /^loading\s*charges?\W*$/i],
-  ["actual_weight", /^actual\s*w(eigh)?t\W*$/i],
+  // "Actual Thickness" since the user renamed the column (2026-12-05); "Actual Weight" on older files.
+  ["actual_weight", /^actual\s*(w(eigh)?t|thickness|thk)\W*$/i],
   // NOTE and LENGTH are the same column (标准, 1280MM, CONCENTRIC…); sheets use either header.
   ["note", /^(note|notes|remark|remarks|length|note\s*\/\s*length|length\s*\/\s*note)$/i],
   // Also only used to find the unlabeled actual-weight column (see below).

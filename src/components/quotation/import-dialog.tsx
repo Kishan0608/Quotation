@@ -1,11 +1,12 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, ChevronDown, Download, FileText, FileUp, Loader2, MessageSquareText, Plus, ScanText, Search } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, Download, FileText, FileUp, MessageSquareText, Plus, ScanText, Search } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/dialog";
+import { RingSpinner } from "@/components/ui/spinner";
 import { useInventoryChanges } from "./use-inventory-changes";
 import { cn } from "@/lib/cn";
 import { fmtMoney, fmtQty, parseNumber, round2, todayISO } from "@/lib/format";
@@ -104,6 +105,7 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
   const [states, setStates] = useState<RowState[]>([]);
   const [onlyRed, setOnlyRed] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const busy = busySince != null;
 
   // The picture preview lives as long as its file.
@@ -135,8 +137,36 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
     if (busy) return;
     reset();
     setPasted("");
+    setMode("file");
     onClose();
   };
+
+  // U = Upload a file (switches tab, or opens file picker when already on Upload), P = Paste text.
+  useEffect(() => {
+    if (!open || result || busy) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const t = e.target instanceof HTMLElement ? e.target : null;
+      if (t && (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) {
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          t.blur();
+        }
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === "u") {
+        e.preventDefault();
+        if (mode !== "file") setMode("file");
+        else fileInputRef.current?.click();
+      } else if (k === "p") {
+        e.preventDefault();
+        setMode("text");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, result, busy, mode]);
 
   /** Fields that come from the inventory item (a length given in the list wins; the customer's note follows it). */
   const fill = (row: ImportRow, item: PickerItem | null): Pick<RowState, "weight" | "actual" | "price" | "length"> => {
@@ -389,15 +419,17 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
           <div className="inline-flex rounded-lg bg-slate-100 p-1 text-sm" role="tablist">
             {(
               [
-                ["file", "Upload a file", <FileUp key="f" className="size-4" />],
-                ["text", "Paste text", <MessageSquareText key="t" className="size-4" />],
+                ["file", "Upload a file", "U", <FileUp key="f" className="size-4" />],
+                ["text", "Paste text", "P", <MessageSquareText key="t" className="size-4" />],
               ] as const
-            ).map(([key, label, icon]) => (
+            ).map(([key, label, shortcut, icon]) => (
               <button
                 key={key}
                 type="button"
                 role="tab"
                 aria-selected={mode === key}
+                aria-keyshortcuts={shortcut}
+                title={`${label} (${shortcut})`}
                 disabled={busy}
                 onClick={() => setMode(key)}
                 className={cn("inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors", mode === key ? "bg-white text-slate-900 shadow-sm" : "text-slate-600 hover:text-slate-900")}
@@ -421,12 +453,13 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
                 busy && "pointer-events-none",
               )}
             >
-              {busy ? <Loader2 className="size-10 animate-spin text-brand-600" /> : <FileUp className="size-10 text-slate-400" />}
+              {busy ? <RingSpinner size={40} className="text-brand-600" /> : <FileUp className="size-10 text-slate-400" />}
               <div>
                 <p className="text-sm font-semibold text-slate-800">{busy ? (reading && reading.n > 1 ? `Reading file ${reading.i} of ${reading.n}: ${reading.name}` : `Reading ${file?.name ?? "the file"}`) : "Drop files here, click to choose, or paste a screenshot (Ctrl+V)"}</p>
                 <p className="mt-1 text-xs text-slate-500">{busy ? `${stage} ${seconds ? `(${seconds}s)` : ""}` : "Excel, CSV, PDF or photos · one or several files · up to 10 MB each"}</p>
               </div>
               <input
+                ref={fileInputRef}
                 type="file"
                 accept={ACCEPT}
                 multiple
@@ -519,7 +552,7 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
                     <th className="px-2 py-2">In the list</th>
                     <th className="w-[19rem] px-2 py-2">Items</th>
                     <th className="w-20 px-1.5 py-2 text-right">WT in kgs</th>
-                    <th className="w-28 px-1.5 py-2">Actual weight</th>
+                    <th className="w-28 px-1.5 py-2">Actual thickness</th>
                     <th className="w-24 px-1.5 py-2 text-right">RMB/PCS</th>
                     <th className="w-20 px-1.5 py-2 text-right">QTY</th>
                     <th className="w-44 px-1.5 py-2">Note / Length</th>
@@ -593,7 +626,7 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
                             <input aria-label="WT in kgs" inputMode="decimal" value={s.weight} disabled={off} onChange={(e) => setRow(i, { weight: e.target.value })} className={cn(cell, "num text-right")} />
                           </td>
                           <td className="px-1.5 py-2">
-                            <input aria-label="Actual weight" value={s.actual} disabled={off} onChange={(e) => setRow(i, { actual: e.target.value })} className={cell} />
+                            <input aria-label="Actual thickness" value={s.actual} disabled={off} onChange={(e) => setRow(i, { actual: e.target.value })} className={cell} />
                           </td>
                           <td className="px-1.5 py-2">
                             <input
@@ -799,7 +832,7 @@ function ItemChooser({
                   aria-label="Search the inventory"
                   className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-slate-400"
                 />
-                {searching ? <Loader2 className="size-4 animate-spin text-slate-400" /> : null}
+                {searching ? <RingSpinner size={16} className="text-slate-400" /> : null}
               </div>
               <p className="px-3 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">{q.trim() ? "Inventory" : "Best matches"}</p>
               <div className="scroll-thin max-h-64 overflow-y-auto pb-1">

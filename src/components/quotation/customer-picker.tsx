@@ -1,10 +1,11 @@
 "use client";
 
-import { Loader2, Plus, UserRound } from "lucide-react";
+import { Plus, UserRound } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { createCustomer } from "@/app/(app)/customers/actions";
 import { Input } from "@/components/ui/field";
+import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { customerKey, type CustomerPick } from "@/lib/customers/schema";
 
@@ -149,7 +150,7 @@ export function CustomerPicker({ id, value, details, disabled, onChange, onPick 
             ))}
             {loading && !items.length ? (
               <p className="flex items-center gap-2 px-3 py-2 text-slate-500">
-                <Loader2 className="size-3.5 animate-spin" /> Searching…
+                <RingSpinner size={14} /> Searching…
               </p>
             ) : null}
           </div>
@@ -163,7 +164,7 @@ export function CustomerPicker({ id, value, details, disabled, onChange, onPick 
               onClick={saveNew}
               className={cn("flex w-full items-center gap-2 border-t border-slate-100 px-3 py-2 text-left font-medium text-brand-700", active === items.length ? "bg-brand-50" : "hover:bg-brand-50")}
             >
-              {saving ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
+              {saving ? <RingSpinner size={16} /> : <Plus className="size-4" />}
               Save “{q}” as a new customer
             </button>
           ) : null}

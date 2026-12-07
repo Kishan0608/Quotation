@@ -11,7 +11,7 @@ export const MAX_EXTRA_COLUMNS = 15;
 
 const hexColor = z.string().regex(/^#[0-9a-f]{6}$/i);
 const borderEdge = z.union([z.literal(1), z.literal(2)]).optional();
-const cellFmtSchema = z
+export const cellFmtSchema = z
   .object({
     font: z.enum(FONTS).optional(),
     size: z.number().int().min(6).max(72).optional(),

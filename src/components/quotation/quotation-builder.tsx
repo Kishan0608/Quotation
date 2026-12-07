@@ -4,12 +4,14 @@ import { ArrowLeft, ClipboardList, Copy, FileUp, Save, Trash2 } from "lucide-rea
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { deleteQuotation, saveQuotation } from "@/app/(app)/quotations/actions";
+import { deleteQuotation, loadCustomerPriceHistory, saveQuotation } from "@/app/(app)/quotations/actions";
 import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/field";
+import { LoadingOverlay } from "@/components/ui/loading-overlay";
+import type { PriceRefEntry } from "@/lib/data/quotations";
 import { fmtDateTime, parseNumber, round2 } from "@/lib/format";
 import type { CustomerPick } from "@/lib/customers/schema";
 import type { PickerItem } from "@/lib/inventory/types";
@@ -81,6 +83,30 @@ export function QuotationBuilder(props: BuilderProps) {
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [priceHistory, setPriceHistory] = useState<{ quotes: Map<string, PriceRefEntry>; loadings: Map<string, PriceRefEntry> } | null>(null);
+
+  // Per-item previous prices from this customer's past quotations & loadings (newest first per item, never printed in PDF).
+  useEffect(() => {
+    const cname = header.customer_name.trim();
+    const cperson = header.contact_person.trim();
+    if (!cname && !cperson) {
+      setPriceHistory(null);
+      return;
+    }
+    let stale = false;
+    const timer = setTimeout(() => {
+      void loadCustomerPriceHistory({ customerName: cname, contactPerson: cperson, exceptId: id }).then((res) => {
+        if (stale || !res.ok) return;
+        const quotes = new Map(res.data.quotes);
+        const loadings = new Map(res.data.loadings);
+        setPriceHistory(quotes.size || loadings.size ? { quotes, loadings } : null);
+      });
+    }, 300);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [header.customer_name, header.contact_person, id]);
 
   const isNew = id == null;
   // Lines of a deleted sheet (e.g. brought back by Undo) are ignored.
@@ -561,7 +587,7 @@ export function QuotationBuilder(props: BuilderProps) {
             </Button>
           ) : null}
           {!readOnly ? (
-            <Button variant="outline" onClick={() => setImportOpen(true)} title="Import items from an Excel, CSV, PDF or photo">
+            <Button variant="outline" onClick={() => setImportOpen(true)} data-shortcut="i" aria-keyshortcuts="I" title="Import items from an Excel, CSV, PDF or photo (I)">
               <FileUp /> Import
             </Button>
           ) : null}
@@ -571,7 +597,7 @@ export function QuotationBuilder(props: BuilderProps) {
             customerSheet={header.sheet_names[0] || "Quotation"}
           />
           {!readOnly ? (
-            <Button onClick={save} loading={saving} title="Save (Ctrl+S)">
+            <Button onClick={save} loading={saving} data-shortcut="s" aria-keyshortcuts="S" title="Save (Ctrl+S)">
               <Save /> Save
             </Button>
           ) : null}
@@ -715,6 +741,7 @@ export function QuotationBuilder(props: BuilderProps) {
           onRenameSheet={(i, name) => (i === 0 ? toast.info("The China sheet keeps its name.") : renameSheet(i - 1, name))}
           onDeleteSheet={(i) => (i === 0 ? toast.info("The China sheet can't be deleted.") : deleteSheet(i - 1))}
           lockTotals={chinaView}
+          priceHistory={priceHistory}
           onColumnsChange={patchColumns}
           readOnly={readOnly}
           onUndo={undo}
@@ -756,6 +783,7 @@ export function QuotationBuilder(props: BuilderProps) {
       </fieldset>
 
       <ImportDialog open={importOpen} onClose={() => setImportOpen(false)} onAdd={addItems} priceOf={(item) => lineFromItem(item, 1, header, sheetIndex).unit_price} />
+      {saving ? <LoadingOverlay label="Saving" detail="The quotation and its lines…" /> : null}
       <ConfirmDialog
         open={sheetToDelete != null}
         title={`Delete sheet "${sheetToDelete != null ? header.sheet_names[sheetToDelete] : ""}"?`}

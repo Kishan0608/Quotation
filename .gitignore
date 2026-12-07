@@ -43,3 +43,7 @@ next-env.d.ts
 
 # windows shortcuts
 *.lnk
+
+# client and China loading files (private business data, never pushed)
+/Client Loading Details/
+/China Loading Details/

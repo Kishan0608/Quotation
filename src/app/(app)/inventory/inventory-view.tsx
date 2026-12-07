@@ -23,6 +23,8 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/field";
 import { EmptyState } from "@/components/ui/page-header";
 import { Pagination } from "@/components/ui/pagination";
+import { LoadingOverlay } from "@/components/ui/loading-overlay";
+import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { DEFAULT_SORT, PAGE_SIZES, type InventoryFilters, type InventorySort } from "@/lib/inventory/filters";
 import { fmtMoney, fmtQty, fmtWeight } from "@/lib/format";
@@ -45,6 +47,8 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
   const router = useRouter();
   const pathname = usePathname();
   const [pending, startTransition] = useTransition();
+  /** The page is changing because of typing in the search box (no blocking loader then). */
+  const [typing, setTyping] = useState(false);
 
   // Local copy so inline edits show instantly; re-synced whenever the server sends new rows.
   const [rows, setRows] = useState(initialRows);
@@ -72,6 +76,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
       params.set(k, String(v));
     }
     const qs = params.toString();
+    setTyping("q" in patch);
     startTransition(() => router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false }));
   };
 
@@ -152,6 +157,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-slate-400" />
                 <Input id="inv-search" value={search} onChange={(e) => onSearch(e.target.value)} placeholder='Item or note…' className="pl-9" />
+                {pending && typing ? <RingSpinner size={16} className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500" label="Searching" /> : null}
               </div>
             </div>
           </div>
@@ -174,7 +180,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
             <Button variant="outline" onClick={() => setImportOpen(true)}>
               <FileUp /> Import Excel
             </Button>
-            <Button onClick={() => setForm({ kind: "create" })}>
+            <Button onClick={() => setForm({ kind: "create" })} data-shortcut="n" aria-keyshortcuts="N">
               <Plus /> Add item
             </Button>
           </div>
@@ -183,6 +189,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
         {loadError ? <p className="m-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{loadError}</p> : null}
 
         {/* Table */}
+        {pending && !typing ? <LoadingOverlay /> : null}
         <div className={cn("scroll-thin overflow-x-auto transition-opacity", pending && "opacity-60")}>
           {rows.length === 0 ? (
             <EmptyState
@@ -211,7 +218,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
                   {sortHeader("Wt (kg)", "weight", "w-[11%] pr-3 text-right")}
                   {sortHeader(`Price/pc (${baseCurrency})`, "price", "w-[13%] pr-3 text-right")}
                   {sortHeader("Quantity", "quantity", "w-[11%] pr-3 text-right")}
-                  <th className="w-[16%] py-2.5 pr-2 pl-10 font-medium">Actual weight</th>
+                  <th className="w-[16%] py-2.5 pr-2 pl-10 font-medium">Actual thickness</th>
                   <th className="w-[15%] py-2.5 pr-2 pl-4 font-medium">Note / Length</th>
                   <th className="w-[10%] px-3 py-2.5 text-right font-medium">
                     <span className="sr-only">Actions</span>
@@ -234,7 +241,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
                       <InlineCell kind="number" label="Quantity" editable value={row.stock_qty} display={fmtQty(row.stock_qty)} onSave={(v) => saveField(row, "stock_qty", v ?? 0)} />
                     </td>
                     <td className="py-1.5 pr-1 pl-8 text-xs">
-                      <InlineCell kind="text" align="left" label="Actual weight" editable value={row.actual_weight} display={row.actual_weight ?? ""} onSave={(v) => saveField(row, "actual_weight", v)} />
+                      <InlineCell kind="text" align="left" label="Actual thickness" editable value={row.actual_weight} display={row.actual_weight ?? ""} onSave={(v) => saveField(row, "actual_weight", v)} />
                     </td>
                     <td className="py-1.5 pr-1 pl-2 text-xs">
                       <InlineCell kind="text" align="left" label="Note / Length" editable value={row.note} display={row.note ?? ""} onSave={(v) => saveField(row, "note", v)} />

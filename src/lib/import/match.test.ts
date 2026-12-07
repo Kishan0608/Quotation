@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PickerItem } from "@/lib/inventory/types";
 import { boxesToCandidates, type Box } from "./layout";
-import { matchCandidates } from "./match";
-import { parseTable } from "./parse-lines";
+import { matchCandidates, nominalBore, normalizeName, pipeSize } from "./match";
+import { parseLine, parseTable } from "./parse-lines";
 
 const item = (id: string, description: string, note: string, weight_kg: number): PickerItem => ({ id, description, note, weight_kg, unit_price: 1, stock_qty: 0, actual_weight: null });
 // Versions of the same pipe as the live inventory has them (2026-11-25).
@@ -135,5 +135,89 @@ describe("a table that goes on over the next page without its headings", () => {
 
   it("without a table before it, a page is read line by line as before", () => {
     assert.equal(boxesToCandidates(page2).table, false);
+  });
+});
+
+describe("a typed list under wall headings (B class / C class / Sch40 / sch40 tee)", () => {
+  const stock = [
+    item("s15", '11/2"XSCH40', "Standard", 1),
+    item("b1", "48X2.5MM", "115MM", 0.2),
+    item("b2", "48X3MM", "115MM", 0.24),
+    item("b3", "48X4MM", "115MM", 0.3),
+    // Not a B / C class elbow: a 45° one, and a schedule pipe written in mm.
+    item("e45", "48X5MM 45°", "115MM", 0.2),
+    item("mm40", "48.3 X5.08MM 90°", "Standard", 0.4),
+    item("s1", '1"XSCH40', "Standard", 0.2),
+    item("bend", '6"XSCH40 3D BEND', "Standard", 20),
+    item("t6", '6"XSCH40 TEE', "", 9.2),
+    item("t64", '6"X4"XSCH40 TEE', "", 7),
+    item("t42", '4"X2"XSCH40 TEE', "", 3),
+  ];
+  const text = ["B class", '1.5" 3000pc', "C class", '1.5" 2000pc', "Sch40", '1" 2000pc', "sch40 3d iss bend", '6" 30pc', "sch40 tee", '6" 100pc', "6x4 50pc", "4x2 50pc"];
+  const rows = matchCandidates(text.map(parseLine).filter((c) => c != null), stock);
+
+  it("headings are not lines; every line keeps its quantity", () => {
+    assert.deepEqual(rows.map((r) => r.qty), [3000, 2000, 2000, 30, 100, 50, 50]);
+  });
+
+  it("B / C class: never the SCH40 item; B takes the thinnest mm wall, C the thickest, the class as the note", () => {
+    assert.deepEqual([rows[0].status, rows[0].note, rows[0].matches.map((m) => m.item.id)], ["matched", "B CLASS", ["b1", "b2", "b3"]]);
+    assert.deepEqual([rows[1].status, rows[1].note, rows[1].matches.map((m) => m.item.id)], ["matched", "C CLASS", ["b3", "b1", "b2"]]);
+  });
+
+  it("Sch40 / sch40 bend / sch40 tee: the schedule and the kind go on each line (6x4 = 6\"X4\")", () => {
+    assert.deepEqual(rows.slice(2).map((r) => [r.status, r.matches[0]?.item.id]), [
+      ["matched", "s1"],
+      ["matched", "bend"],
+      ["matched", "t6"],
+      ["matched", "t64"],
+      ["matched", "t42"],
+    ]);
+  });
+});
+
+describe("a list typed the customer's way: OD x wall without mm, a size in DN under \"Ellbow Seamless S.40\"", () => {
+  const stock = [
+    item("e76", "76X4MM", "190MM", 0.78),
+    item("p219", "219X5.75MM", "560MM", 10.1),
+    item("s15", '11/2"XSCH40', "Standard", 0.3),
+    item("s4", '4"XSCH40 90°', "Standard", 3.2),
+    item("t4", '4"XSCH40 TEE', "", 4.07),
+    item("s8", "219XSCH40", "Standard", 18),
+    item("s14", '14"XSTD', "Standard", 63),
+  ];
+  const text = ["76x4 1000", "219x5.75 mm400", "Ellbow Seamless S.40", "40mm 2000", "100mm 1000", "200mm 200", "350mm 10"];
+  const rows = matchCandidates(text.map(parseLine).filter((c) => c != null), stock);
+
+  it("76x4 is 76X4MM; the quantity typed against the mm (mm400) is read", () => {
+    assert.deepEqual([rows[0].status, rows[0].matches[0]?.item.id, rows[0].qty], ["matched", "e76", 1000]);
+    assert.deepEqual([rows[1].matches[0]?.item.id, rows[1].qty], ["p219", 400]);
+  });
+
+  it("40 / 100 / 200 mm under S.40 are DN: 11/2\", 4\" and 8\" SCH40 elbows (219XSCH40 is 8\" SCH40)", () => {
+    assert.deepEqual(rows.slice(2, 5).map((r) => [r.status, r.matches[0]?.item.id, r.qty]), [
+      ["matched", "s15", 2000],
+      ["matched", "s4", 1000],
+      ["matched", "s8", 200],
+    ]);
+  });
+
+  it("350 mm = 14\" SCH40, not in stock: red, never the 14\"XSTD (another wall) taken for it", () => {
+    assert.equal(rows[5].status, "check");
+  });
+
+  it("DN100 / 100 NB are always 4\"; a bare 100mm only under a heading", () => {
+    assert.equal(nominalBore("DN100", false), '4"');
+    assert.equal(nominalBore("100 NB elbow", false), '4" elbow');
+    assert.equal(nominalBore("100mm", false), null);
+    assert.equal(nominalBore("100mm", true), '4"');
+    assert.equal(nominalBore("114mm", true), null, "114 is no DN");
+    assert.equal(nominalBore("100mm x 4mm", true), null);
+  });
+
+  it("an OD with a schedule is that inch size: 219XSCH40 = 8\" SCH40 (8.18 mm), a bare 12XSCH40 is not read", () => {
+    const s = pipeSize(normalizeName("219XSCH40"));
+    assert.deepEqual([s?.key, s?.wall, s?.family], ['8"', 8.18, "sch"]);
+    assert.equal(pipeSize(normalizeName("12XSCH40")), null);
   });
 });

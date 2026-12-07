@@ -1,8 +1,10 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
 import { authorize, type ActionResult } from "@/lib/auth/dal";
 import { dbErrorMessage } from "@/lib/data/errors";
+import { customerPriceHistory, type CustomerPriceHistory } from "@/lib/data/quotations";
 import { saveQuotationSchema } from "@/lib/quotation/schema";
 import { firstError, uuidSchema } from "@/lib/validation";
 
@@ -38,4 +40,36 @@ export async function deleteQuotation(id: unknown): Promise<ActionResult> {
   revalidatePath("/quotations");
   revalidatePath("/dashboard");
   return { ok: true, data: undefined, message: `Quotation ${data.quote_no} deleted.` };
+}
+
+export async function loadCustomerPriceHistory(input: unknown): Promise<ActionResult<CustomerPriceHistory>> {
+  const auth = await authorize();
+  if (!auth.ok) return auth;
+  const parsed = z
+    .object({
+      customerName: z.string().trim().max(200),
+      contactPerson: z.string().trim().max(120).optional().default(""),
+      extraTerms: z.array(z.string().trim().max(200)).max(12).optional().default([]),
+      exceptId: uuidSchema.nullable().optional(),
+      exceptLoadingId: uuidSchema.nullable().optional(),
+      beforeLoadingNo: z.number().int().positive().nullable().optional(),
+      onOrBefore: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+      party: z.string().trim().max(120).nullable().optional(),
+      partyKnown: z.boolean().optional(),
+    })
+    .safeParse(input);
+  if (!parsed.success) return { ok: true, data: { quotes: [], loadings: [] } };
+  if (!parsed.data.customerName && !parsed.data.contactPerson && !parsed.data.extraTerms.length) return { ok: true, data: { quotes: [], loadings: [] } };
+  const data = await customerPriceHistory(auth.supabase, {
+    customerName: parsed.data.customerName,
+    contactPerson: parsed.data.contactPerson,
+    extraTerms: parsed.data.extraTerms,
+    exceptQuotationId: parsed.data.exceptId ?? null,
+    exceptLoadingId: parsed.data.exceptLoadingId ?? null,
+    beforeLoadingNo: parsed.data.beforeLoadingNo ?? null,
+    onOrBefore: parsed.data.onOrBefore ?? null,
+    party: parsed.data.party ?? null,
+    partyKnown: parsed.data.partyKnown ?? false,
+  });
+  return { ok: true, data };
 }

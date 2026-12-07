@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, FileSpreadsheet, Loader2, Sparkles, UploadCloud } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FileSpreadsheet, Sparkles, UploadCloud } from "lucide-react";
 import type { Workbook } from "exceljs";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
@@ -8,6 +8,7 @@ import { suggestColumns } from "@/app/(app)/import/actions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/dialog";
+import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { loadXlsx } from "@/lib/excel-load";
 import { detectCustomerColumns, mergeCustomerRows, parseCustomerWorkbook, type CustomerColumns, type CustomerField, type CustomerImportResult } from "@/lib/customers/excel-import";
@@ -184,7 +185,7 @@ export function CustomerImportDialog({ open, onClose }: { open: boolean; onClose
           )}
         >
           <span className="grid size-12 place-items-center rounded-full bg-white text-brand-600 shadow-sm ring-1 ring-slate-200">
-            {parsing ? <span className="size-5 animate-spin rounded-full border-2 border-brand-600 border-t-transparent" /> : <UploadCloud className="size-6" />}
+            {parsing ? <RingSpinner size={22} className="text-brand-600" /> : <UploadCloud className="size-6" />}
           </span>
           <p className="mt-4 text-sm font-medium text-slate-900">{parsing ? `Reading ${fileName}…` : "Drop your .xlsx files here"}</p>
           <p className="mt-1 max-w-md text-xs text-slate-500">One or several customer lists: every sheet of every file is read, and a customer in two files comes in once.</p>
@@ -210,7 +211,7 @@ export function CustomerImportDialog({ open, onClose }: { open: boolean; onClose
             {result.truncated ? <Badge tone="red">Only the first 5,000 customers are imported</Badge> : null}
             {aiBusy ? (
               <span className="inline-flex items-center gap-1 text-xs text-violet-700">
-                <Loader2 className="size-3 animate-spin" /> AI is checking the columns…
+                <RingSpinner size={12} /> AI is checking the columns…
               </span>
             ) : read.files.some((f) => f.ai) ? (
               <span className="inline-flex items-center gap-1 text-xs text-violet-700">

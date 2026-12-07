@@ -91,7 +91,7 @@ export function exportColumns(doc: Pick<QuoteDocument, "company" | "header">): E
     { key: "description", header: "Items", kind: "text", width: 34, pdfWidth: "auto", align: "left", value: (l) => l.description },
   ];
   cols.push({ key: "unit_weight_kg", header: "WT IN KGS", kind: "weight", width: 11, pdfWidth: 14, align: "right", value: (l) => l.unit_weight_kg });
-  cols.push({ key: "actual_weight", header: "Actual Weight", kind: "text", width: 18, pdfWidth: 22, align: "left", value: (l) => l.actual_weight || null });
+  cols.push({ key: "actual_weight", header: "Actual Thickness", kind: "text", width: 18, pdfWidth: 22, align: "left", value: (l) => l.actual_weight || null });
   cols.push(
     { key: "unit_price", header: pricePerPieceLabel(company.base_currency), kind: "money", width: 12, pdfWidth: 18, align: "right", value: (l) => l.unit_price ?? 0 },
     { key: "qty", header: "QTY", kind: "qty", width: 10, pdfWidth: 13, align: "right", value: (l) => l.qty ?? 0 },

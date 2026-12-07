@@ -10,12 +10,11 @@ import { uuidSchema } from "@/lib/validation";
 export const metadata: Metadata = { title: "Quotation" };
 
 export default async function QuotationPage({ params }: PageProps<"/quotations/[id]">) {
-  const user = await requireUser();
   const id = uuidSchema.safeParse((await params).id);
   if (!id.success) notFound();
 
   const supabase = await createClient();
-  const [quotation, ctx] = await Promise.all([getQuotation(supabase, id.data), loadBuilderContext(supabase)]);
+  const [user, quotation, ctx] = await Promise.all([requireUser(), getQuotation(supabase, id.data), loadBuilderContext(supabase)]);
   if (!quotation) notFound();
 
   return (

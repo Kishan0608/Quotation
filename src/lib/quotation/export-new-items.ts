@@ -33,7 +33,7 @@ export async function buildNewItemsWorkbook(items: NewItem[], title: string): Pr
     ["WT IN KGS", 12, true],
     ["RMB/PCS", 12, true],
     ["QTY", 10, false],
-    ["ACTUAL WEIGHT", 18, true],
+    ["ACTUAL THICKNESS", 18, true],
     ["NOTE / LENGTH", 22, false],
   ];
   ws.columns = headers.map(([, width]) => ({ width }));

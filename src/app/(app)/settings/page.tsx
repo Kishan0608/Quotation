@@ -8,8 +8,7 @@ import { SettingsForm } from "./settings-form";
 export const metadata: Metadata = { title: "Company settings" };
 
 export default async function SettingsPage() {
-  await requireUser();
-  const settings = await getCompanySettings(await createClient());
+  const [, settings] = await Promise.all([requireUser(), createClient().then(getCompanySettings)]);
   if (!settings) return <AccessDenied message="Company settings are missing. Run the database migration first." />;
 
   return (

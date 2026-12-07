@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ComponentProps } from "react";
 import { cn } from "@/lib/cn";
+import { RingSpinner } from "./spinner";
 
 type Variant = "primary" | "secondary" | "outline" | "ghost" | "danger" | "excel";
 type Size = "sm" | "md" | "lg" | "icon" | "icon-sm";
@@ -36,7 +37,7 @@ type ButtonProps = ComponentProps<"button"> & { variant?: Variant; size?: Size; 
 export function Button({ variant, size, loading, className, children, disabled, type = "button", ...props }: ButtonProps) {
   return (
     <button type={type} className={buttonClasses(variant, size, className)} disabled={disabled || loading} aria-busy={loading || undefined} {...props}>
-      {loading ? <span className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent" aria-hidden /> : null}
+      {loading ? <RingSpinner size={16} /> : null}
       {children}
     </button>
   );

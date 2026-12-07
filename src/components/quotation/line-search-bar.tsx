@@ -1,8 +1,9 @@
 "use client";
 
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, Loader2, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Input, Select } from "@/components/ui/field";
+import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { fmtMoney, fmtWeight } from "@/lib/format";
 import type { PickerItem } from "@/lib/inventory/types";
@@ -151,7 +152,7 @@ export function LineSearchBar({ lines, header, inventoryVersion, left, readOnly,
           </div>
           {loading ? (
             <p className="flex items-center justify-center gap-2 px-3 py-6 text-sm text-slate-500">
-              <Loader2 className="size-4 animate-spin" /> Loading the inventory…
+              <RingSpinner size={16} /> Loading the inventory…
             </p>
           ) : loadFailed ? (
             <p className="px-3 py-6 text-center text-sm text-red-600">Could not load the inventory. Check the connection and try again.</p>

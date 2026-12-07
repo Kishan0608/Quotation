@@ -11,6 +11,8 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/field";
 import { EmptyState } from "@/components/ui/page-header";
 import { Pagination } from "@/components/ui/pagination";
+import { LoadingOverlay } from "@/components/ui/loading-overlay";
+import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import type { QuotationFilters, QuotationListRow } from "@/lib/data/quotations";
 import { fmtDate, fmtMoney, fmtQty, fmtWeight } from "@/lib/format";
@@ -27,6 +29,8 @@ export function QuotationsList({ rows, total, filters, loadError }: Props) {
   const router = useRouter();
   const pathname = usePathname();
   const [pending, startTransition] = useTransition();
+  /** The page is changing because of typing in the search box (no blocking loader then). */
+  const [typing, setTyping] = useState(false);
   const [search, setSearch] = useState(filters.q);
   const [toDelete, setToDelete] = useState<QuotationListRow | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -43,6 +47,7 @@ export function QuotationsList({ rows, total, filters, loadError }: Props) {
     if (Number(merged.page) > 1) params.set("page", String(merged.page));
     if (Number(merged.size) !== 25) params.set("size", String(merged.size));
     const qs = params.toString();
+    setTyping("q" in patch);
     startTransition(() => router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false }));
   };
 
@@ -75,11 +80,13 @@ export function QuotationsList({ rows, total, filters, loadError }: Props) {
             placeholder="Search quotation no. or customer"
             className="pl-9"
           />
+          {pending && typing ? <RingSpinner size={16} className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500" label="Searching" /> : null}
         </div>
       </div>
 
       {loadError ? <p className="m-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{loadError}</p> : null}
 
+      {pending && !typing ? <LoadingOverlay /> : null}
       <div className={cn("scroll-thin overflow-x-auto transition-opacity", pending && "opacity-60")}>
         {rows.length === 0 ? (
           <EmptyState

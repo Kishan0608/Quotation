@@ -4,7 +4,8 @@ import { itemNps } from "./ai-prompt";
 import { normalizeName, orderText, pipeSize } from "./match";
 
 /** What a line asks for, as the AI read it. */
-export type Asked = { source: string; length: string | null; size_inch: string | null };
+/** A line as the checks read it; `note` is the customer's own note ("B CLASS" from a heading). */
+export type Asked = { source: string; length: string | null; size_inch: string | null; note?: string | null };
 
 /** Kinds in the order they are looked for: a REDUCING TEE is a tee, a 45° elbow is not a plain one. */
 const KINDS: [string, RegExp][] = [
@@ -85,6 +86,12 @@ export function conflict(asked: Asked, item: PickerItem): string | null {
   // 3.56 mm), another wall beyond (1" B/2.5 MM is not 1" SCH40's 3.38 mm).
   if (lineSize?.wall != null && itemSize?.wall != null && lineSize.family !== itemSize.family && Math.abs(lineSize.wall - itemSize.wall) > 0.1) {
     return `the wall differs (${lineSize.wall} mm in the file, ${itemSize.wall} mm in the item)`;
+  }
+  // A B / C class pipe with no wall written (1.5" under a "B class" heading) is a wall in mm, never
+  // a schedule item: not 11/2"XSCH40 (the user's rule, 2026-12-05). A class line that gives its wall
+  // ("1 1/4" X 3.5MM C CLASS") is judged by that wall above.
+  if (lineSize?.wall == null && /\b[A-D]\s*-?\s*CLASS\b/i.test(`${asked.source} ${asked.note ?? ""}`) && itemSize?.family === "sch") {
+    return "the file asks for a B / C class pipe (a wall in mm), the item is a schedule";
   }
   // Both written as outside diameter x wall: another OD is another item (88 is not 89, 324 not 325).
   if (lineSize?.form === "mm" && itemSize?.form === "mm" && lineSize.od != null && itemSize.od != null && Math.abs(lineSize.od - itemSize.od) >= 0.5) {

@@ -34,7 +34,11 @@ export type ImportRow = {
 /** A note that is really a length (the inventory keeps lengths in its note): "440MM", "6MTRS", "Standard". */
 const isLength = (s: string) => /^(\d+(\.\d+)?\s*(MM|M|MTR|MTRS|METERS?)|STANDARD|STD\.?\s*LENGTH|CONCENTRIC|ECCENTRIC)$/i.test(s.trim());
 
-type Section = { kind: string; length: string };
+/**
+ * The block a line is under: its kind of fitting and length (TEE, CONCENTRIC ...), and the wall
+ * the heading gave for all its lines: a schedule ("Sch40" -> SCH40) or a class ("B class").
+ */
+type Section = { kind: string; length: string; schedule?: string; wallClass?: string };
 /** A line that already says what kind of fitting it is. */
 const FITTING_WORD = /\b(TEE|CAP|REDUCER|BEND|ELBOW|ELL|COUPLING|NIPPLE|FLANGE)\b|°/i;
 
@@ -45,7 +49,35 @@ const FITTING_WORD = /\b(TEE|CAP|REDUCER|BEND|ELBOW|ELL|COUPLING|NIPPLE|FLANGE)\
  */
 function sectionOf(text: string): Section | null {
   const t = text.toUpperCase().trim();
-  if (!t || t.split(/\s+/).length > 6 || /\d\s*("|”|’|'|MM|X\s*\d)|\d{3,}|\d\/\d/.test(t)) return null;
+  if (!t || t.split(/\s+/).length > 6) return null;
+  // A wall for every line below: "Sch40", "SCH 80", "S.40", "S/40", "STD", "XS" or "B class", "C-CLASS", "CLASS B".
+  const SCH = /\bSCH\s*[-./]?\s*(\d{2,3}S?)\b|\bS\s*[-./]?\s*(10|20|30|40|60|80|100|120|140|160)\b/;
+  const sch = t.match(SCH);
+  const schedule = sch ? `SCH${sch[1] ?? sch[2]}` : /\bXXS\b/.test(t) ? "XXS" : /\bXS\b/.test(t) ? "XS" : /\bSTD\b/.test(t) ? "STD" : undefined;
+  const cls = t.match(/\b([A-D])\s*[-.]?\s*CLASS\b|\bCLASS\s*[-.]?\s*([A-D])\b/);
+  const wallClass = cls ? `${cls[1] ?? cls[2]} CLASS` : undefined;
+  const rest = t.replace(new RegExp(SCH.source, "g"), " ");
+  // An item line has a size ("2"", "6X4", "1/2", "60X3MM"); a heading has none.
+  if (/\d\s*("|”|’|'|MM|X\s*\d)|\d{3,}|\d\/\d/.test(rest)) return null;
+  const kind = kindSection(rest);
+  if (!kind && !schedule && !wallClass) return null;
+  return { ...(kind ?? { kind: "", length: "" }), ...(schedule ? { schedule } : {}), ...(wallClass ? { wallClass } : {}) };
+}
+
+/**
+ * A size written as the nominal bore in mm (DN), in inches from the pipe chart's DN column:
+ * "40mm" under "Ellbow Seamless S.40" is 1 1/2", 100 is 4", 350 is 14" (not a 40 mm outside
+ * diameter). "DN100" and "100 NB" always are; a bare "100mm" only under a heading. Null otherwise.
+ */
+export function nominalBore(text: string, underHeading: boolean): string | null {
+  const m = text.trim().match(/^(?:DN\s*-?\s*(\d{2,4})|(\d{2,4})\s*(?:MM)?\s*(?:NB|DN)\b|(\d{2,4})\s*MM\b)(?!\s*[X×*\/.]\s*\d)\s*(.*)$/i);
+  if (!m || (!m[1] && !m[2] && !underHeading)) return null;
+  const row = PIPE_CHART.find((r) => r[2] === Number(m[1] ?? m[2] ?? m[3]));
+  return row ? `${row[0]}"${m[4] ? ` ${m[4]}` : ""}` : null;
+}
+
+/** The kind of fitting a heading names ("MS TEE", "U BEND", "REDUCER CONCENTRIC"), if any. */
+function kindSection(t: string): Section | null {
   const ecc = /\bE{1,2}C{1,2}ENTRIC\b|\bECC\b/.test(t);
   // "CON OR ECC" over a sheet with both: reducers, the kind given on each line.
   if (ecc && /\bCONC?(ENTRIC)?\b/.test(t)) return { kind: "REDUCER", length: "" };
@@ -58,7 +90,8 @@ function sectionOf(text: string): Section | null {
   }
   if (/\bCAP\b/.test(t)) return { kind: "CAP", length: "" };
   if (/\bTEE\b/.test(t)) return { kind: "TEE", length: "" };
-  if (/\bELBOW\b|\bELL\b/.test(t)) return { kind: /\b45\b/.test(t) ? "45°" : "", length: "" };
+  // "Ellbow", "Elbo", "Elbows": typed in a hurry.
+  if (/\bEL+BOW?S?\b|\bELL\b/.test(t)) return { kind: /\b45\b/.test(t) ? "45°" : "", length: "" };
   return null;
 }
 
@@ -344,6 +377,20 @@ export function pipeSize(n: string): PipeSize | null {
     const nps = nominalSize(od);
     return { key: nps != null ? `${nps}"` : `${od}MM`, form: "mm", od, wall: Number(mm[2]), family: "mm", rest: n.slice(mm[0].length) };
   }
+  // An outside diameter with a schedule: the inventory's 219XSCH40 is 8" SCH40, 273XSCH40 10".
+  // A number that is itself a pipe size (12XSCH40, a lost inch mark) is not read as one.
+  const odSchedule = n.match(/^(\d{2,4}(?:\.\d+)?)(?=X(?:SCH|STD|XXS|XS))/);
+  if (odSchedule && !PIPE_CHART.some((r) => r[1] === Number(odSchedule[1]))) {
+    const od = Number(odSchedule[1]);
+    const nps = nominalSize(od);
+    const row = nps != null ? PIPE_CHART.find((r) => r[1] === nps) : undefined;
+    const schedule = n.slice(odSchedule[0].length).match(SCHEDULE);
+    if (row && schedule) {
+      const code = schedule[1] ?? schedule[2];
+      const i = SCHEDULES.findIndex((s) => s.code === code);
+      return { key: `${nps}"`, form: "mm", od, wall: i >= 0 ? row[4][i] : null, family: "sch", rest: n.slice(odSchedule[0].length + schedule[0].length), code };
+    }
+  }
   const inch = n.match(/^(\d*\d\/\d|\d+(?:\.\d+)?)"/);
   const nps = inch ? parseNpsValue(inch[1]) : null;
   if (!inch || nps == null) return null;
@@ -538,12 +585,32 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       source = parts.slice(1).join(" ");
     }
     const spec = specLine(source) ?? describedLine(source);
-    const order = spec ? { text: spec.text, classNote: spec.note, centric: spec.centric } : orderText(source);
+    const read = spec ? { text: spec.text, classNote: spec.note, centric: spec.centric } : orderText(source);
+    const bore = spec ? null : nominalBore(read.text, section != null);
+    const order = bore ? { ...read, text: bore } : read;
+    // The heading's wall for a line that gives none (a list typed under "Sch40", "B class", "sch40 tee").
+    const ownWall = Boolean(order.classNote) || /SCH\s*\d|\bSTD\b|\bXX?S\b|\d\s*MM\b|CLASS/i.test(order.text);
+    let lineText = order.text;
+    // "6x4" under a TEE / REDUCER / schedule / class heading is 6"X4".
+    if (section && (section.kind === "TEE" || section.kind === "REDUCER" || section.schedule || section.wallClass)) {
+      lineText = lineText.replace(/^(\d{1,2}(?:\.\d+)?)\s*[Xx]\s*(\d{1,2}(?:\.\d+)?)(?![\d."])/, '$1"X$2"');
+    }
+    // "76x4" is 76X4MM: an outside diameter (76, 89, 114 ...) and a wall, typed without the "mm".
+    const odWall = lineText.match(/^(\d{2,4}(?:\.\d+)?)\s*[Xx]\s*(\d{1,2}(?:\.\d+)?)(?![\d.\/"]|\s*MM)/i);
+    if (odWall && Number(odWall[1]) >= 25 && nominalSize(Number(odWall[1])) != null && Number(odWall[2]) <= Number(odWall[1]) / 4) {
+      lineText = `${odWall[1]}X${odWall[2]}MM${lineText.slice(odWall[0].length)}`;
+    }
+    const sizeAt = lineText.match(/^((?:\d+\s\d\/\d|\d*\d\/\d|\d+(?:\.\d+)?)"(?:\s*X\s*(?:\d+\s\d\/\d|\d*\d\/\d|\d+(?:\.\d+)?)")?)/);
+    // Under "Sch40": 1" -> 1"XSCH40, 6"X4" -> 6"X4"XSCH40 (the inventory's way of writing it).
+    const scheduleAdded = Boolean(section?.schedule && !ownWall && sizeAt);
+    if (scheduleAdded) lineText = `${sizeAt![1].replace(/\s+/g, "")}X${section!.schedule}${lineText.slice(sizeAt![0].length)}`;
+    // Under "B class" / "C class": the inventory names those pipes by their mm wall, so the user picks it.
+    const classOnly = Boolean(section?.wallClass && !ownWall && sizeAt && !scheduleAdded);
     // Only a line with a size is an item (the letterhead repeated on every page is not).
-    const sized = /\d\s*"|\d\s*X\s*\d|\d\s*MM\b/i.test(order.text);
-    const kindAdded = sized && section != null && section.kind !== "" && !FITTING_WORD.test(order.text);
-    const whole = Boolean(raw.tableRow || (sized && (spec || numbered || order.classNote || order.centric || kindAdded)));
-    const itemText = kindAdded ? `${order.text} ${section!.kind}` : order.text;
+    const sized = /\d\s*"|\d\s*X\s*\d|\d\s*MM\b/i.test(lineText);
+    const kindAdded = sized && section != null && section.kind !== "" && !FITTING_WORD.test(lineText);
+    const whole = Boolean(raw.tableRow || (sized && (spec || numbered || order.classNote || order.centric || kindAdded || scheduleAdded || classOnly)));
+    const itemText = kindAdded ? `${lineText} ${section!.kind}` : lineText;
     // A whole line that is the item (a numbered order line) is read like a table cell.
     const c: ImportCandidate = whole ? { ...raw, text: itemText, name: itemText, tableRow: true } : { ...raw, text: itemText, ...(raw.name ? { name: itemText } : {}) };
 
@@ -561,7 +628,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     // A table row shows its item (and code) only; its note is shown on its own.
     let text = c.tableRow ? [c.code, c.name].filter(Boolean).join(" ") || c.text : c.text;
     let qty = c.qty;
-    let fileNote = c.note && !isLength(c.note) ? c.note.trim() : order.classNote;
+    let fileNote = c.note && !isLength(c.note) ? c.note.trim() : order.classNote || section?.wallClass || "";
     let matches = rank(normalizeName(words.join(" ")), note, prepared);
     if (!c.tableRow && words.length && /^\d{1,2}[.)]\d/.test(words[0])) {
       const unglued = [words[0].replace(/^\d{1,2}[.)]/, ""), ...words.slice(1)];
@@ -655,6 +722,28 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       return out;
     };
     let itemIssues = issuesOf(keep, true);
+
+    // A line under "B class" / "C class" with no wall of its own: never a schedule item (1.5" B class
+    // is not 11/2"XSCH40). The user's rule (2026-12-05): 1.5" is 11/2" = the 48 mm pipe, and B class
+    // is its LOW mm wall (48X2.5MM); C class is the high one (48X4MM). Those come in ready; with only
+    // one wall of that size in the inventory the user picks, from the walls shown thinnest first.
+    if (classOnly) {
+      const want = pipeSize(normalizeName(itemText));
+      // The pipes of that size in mm, of the line's kind (a plain line: plain elbows, not 45°, 1D, TEE ...).
+      const plain = (p: Prepared) => (lineKind.size ? [...lineKind].every((w) => p.kind.has(w)) && p.kind.size === lineKind.size : !FITTING_WORD.test(p.item.description) && !/\b\d+(?:\.\d+)?\s*D\b/i.test(p.item.description));
+      const sized = want ? prepared.filter((p) => p.size?.key === want.key && p.size.family === "mm" && plain(p)) : [];
+      // B / C class pipes are the commercial ones, cut to a length in mm (115MM, 145MM ...); a
+      // "Standard" one in mm (114.3 X6.02MM) is a schedule pipe written in mm.
+      const commercial = sized.filter((p) => /^\d+(?:\.\d+)?\s*MM$/i.test((p.item.note ?? "").trim()));
+      const options = (commercial.length ? commercial : sized).sort((a, b) => (a.size!.wall ?? 0) - (b.size!.wall ?? 0) || (a.size!.od ?? 0) - (b.size!.od ?? 0));
+      const walls = [...new Set(options.map((p) => p.size!.wall))];
+      const cls = section!.wallClass!.charAt(0);
+      const wall = walls.length >= 2 ? (cls === "A" || cls === "B" ? walls[0] : cls === "C" ? walls[walls.length - 1] : null) : null;
+      // Of that wall, the most common OD of the size first (48 for 1.5", not a 50.8 odd one).
+      const chosen = wall != null ? options.filter((p) => p.size!.wall === wall) : [];
+      keep = [...chosen, ...options.filter((p) => !chosen.includes(p))].slice(0, 8).map((p, k) => ({ item: p.item, score: chosen.length && k < chosen.length ? 1 : 0.8, name: lineName }));
+      itemIssues = !keep.length ? ["missing"] : chosen.length === 1 ? [] : ["similar"];
+    }
 
     // Several versions fit equally (another length): the weight the file gives picks the one that
     // weighs that (165X4.75MM at 5.100 kg is the 440MM one, not Standard at 6.200). Only when

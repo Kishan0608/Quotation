@@ -42,7 +42,12 @@ const SKIP = /^(s\.?\s*no\.?|sr\.?\s*no\.?|sl\.?\s*no\.?|total|grand\s*total|sub
  * item text and its quantity. Returns null for blank lines, headings and totals.
  */
 export function parseLine(line: string): ImportCandidate | null {
-  let s = line.replace(/\t/g, " ").replace(/\s+/g, " ").trim();
+  let s = line
+    .replace(/\t/g, " ")
+    // The quantity typed against the unit: "219x5.75 mm400" is 219X5.75MM, 400 pieces.
+    .replace(/(\d\s*mm)(?=\d)/gi, "$1 ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!s || !/[a-z0-9]/i.test(s)) return null;
   if (SKIP.test(s) || (/\b(item|description|particulars?)\b/i.test(s) && /\b(qty|quantity)\b/i.test(s))) return null;
 

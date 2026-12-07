@@ -12,22 +12,17 @@ import { uuidSchema } from "@/lib/validation";
 export const metadata: Metadata = { title: "New quotation" };
 
 export default async function NewQuotationPage({ searchParams }: PageProps<"/quotations/new">) {
-  const user = await requireUser();
-
   const supabase = await createClient();
-  const ctx = await loadBuilderContext(supabase);
+  // ?from=<id> duplicates an existing quotation as a fresh draft.
+  const from = uuidSchema.safeParse((await searchParams).from);
+  const [user, ctx, source] = await Promise.all([requireUser(), loadBuilderContext(supabase), from.success ? getQuotation(supabase, from.data) : null]);
   let header = defaultHeader(ctx.settings);
   let lines: QuoteLine[] = [];
 
-  // ?from=<id> duplicates an existing quotation as a fresh draft.
-  const from = uuidSchema.safeParse((await searchParams).from);
-  if (from.success) {
-    const source = await getQuotation(supabase, from.data);
-    if (source) {
-      const today = todayISO();
-      header = { ...source.header, status: "draft", quote_date: today, valid_until: "" };
-      lines = source.lines.map((l) => ({ ...l, key: newKey() }));
-    }
+  if (source) {
+    const today = todayISO();
+    header = { ...source.header, status: "draft", quote_date: today, valid_until: "" };
+    lines = source.lines.map((l) => ({ ...l, key: newKey() }));
   }
 
   return (

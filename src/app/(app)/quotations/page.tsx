@@ -13,9 +13,8 @@ import { QuotationsList } from "./quotations-list";
 export const metadata: Metadata = { title: "Quotations" };
 
 export default async function QuotationsPage({ searchParams }: PageProps<"/quotations">) {
-  await requireUser();
   const supabase = await createClient();
-  const { filters, list } = await pageOrLast(parseQuotationFilters(await searchParams), (f) => listQuotations(supabase, f));
+  const [, { filters, list }] = await Promise.all([requireUser(), pageOrLast(parseQuotationFilters(await searchParams), (f) => listQuotations(supabase, f))]);
   const { rows, total, error } = list;
 
   return (
@@ -24,7 +23,7 @@ export default async function QuotationsPage({ searchParams }: PageProps<"/quota
       <PageHeader
         title="Quotations"
         actions={
-          <ButtonLink href="/quotations/new">
+          <ButtonLink href="/quotations/new" data-shortcut="n" aria-keyshortcuts="N">
             <FilePlus2 /> New quotation
           </ButtonLink>
         }

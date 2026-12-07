@@ -85,6 +85,8 @@ import {
   type QuoteTotals,
 } from "@/lib/quotation/types";
 import { useLocalStorage, writeLocalStorage } from "@/lib/use-local-storage";
+import type { PriceRefEntry } from "@/lib/data/quotations";
+import { itemKey } from "@/lib/loading/prices";
 import type { PickerItem } from "@/lib/inventory/types";
 import { ItemSuggestList, useItemSuggestions } from "./item-suggest";
 import { SheetFilterMenu, type FilterValue } from "./sheet-filter";
@@ -102,6 +104,8 @@ type BuiltinId =
   | "amount"
   | "remarks";
 
+type PriceHistory = { quotes: Map<string, PriceRefEntry>; loadings: Map<string, PriceRefEntry> };
+
 type Col = {
   /** Built-in id, or `x:<key>` for an extra column. */
   id: string;
@@ -112,9 +116,15 @@ type Col = {
   /** The label is the default "Column L" title, not a name the user typed. */
   placeholder?: boolean;
   width: number;
-  kind: "index" | "text" | "number" | "computed" | "extra";
+  kind: "index" | "text" | "number" | "computed" | "extra" | "ref";
   align: "left" | "center" | "right";
 };
+
+function refEntry(line: QuoteLine | null, col: Col, priceHistory: PriceHistory | null | undefined): PriceRefEntry | null {
+  if (!line || col.kind !== "ref" || !priceHistory || !line.description.trim()) return null;
+  const key = itemKey(line.description, line.remarks ?? "");
+  return col.id === "ref:prev_quote" ? (priceHistory.quotes.get(key) ?? null) : (priceHistory.loadings.get(key) ?? null);
+}
 
 const GHOST_ROWS = 5;
 /** The sheet always shows at least this many rows (above TOTAL), like an empty workbook. */
@@ -140,7 +150,7 @@ function columns(currency: string): Col[] {
     b("idx", "No.", 48, "index", "center"),
     b("description", "Items", 300, "text", "left"),
     b("unit_weight_kg", "WT IN KGS", 96, "number", "right"),
-    b("actual_weight", "Actual Weight", 150, "text", "left"),
+    b("actual_weight", "Actual Thickness", 150, "text", "left"),
     b("unit_price", pricePerPieceLabel(currency), 104, "number", "right"),
     b("qty", "QTY", 84, "number", "right"),
     b("total_weight", "Total KG", 104, "computed", "right"),
@@ -341,6 +351,8 @@ type Props = {
   onAddSheet: () => void;
   /** Total KG / Total Amount can't be typed over (the China sheet). */
   lockTotals?: boolean;
+  /** Read-only reference prices per item from this customer's past quotations & loadings (excluded from PDF/Excel). */
+  priceHistory?: PriceHistory | null;
   onRenameSheet: (i: number, name: string) => void;
   onDeleteSheet: (i: number) => void;
   /** Extra columns added/renamed/deleted, or standard columns deleted (hidden) / shown again. */
@@ -370,6 +382,7 @@ export function SheetGrid({
   onSelectSheet,
   onAddSheet,
   lockTotals = false,
+  priceHistory = null,
   onRenameSheet,
   onDeleteSheet,
   onColumnsChange,
@@ -415,12 +428,18 @@ export function SheetGrid({
             align: "left",
           },
     );
+    if (priceHistory && (priceHistory.quotes.size > 0 || priceHistory.loadings.size > 0)) {
+      list.push(
+        { id: "ref:prev_quote", builtin: null, label: "Prev. Quote", width: 108, kind: "ref", align: "right" },
+        { id: "ref:prev_loading", builtin: null, label: "Prev. Loading", width: 108, kind: "ref", align: "right" },
+      );
+    }
     return list.map((c) => ({
       ...c,
       width:
         resizing?.id === c.id ? resizing.width : (savedWidths[c.id] ?? c.width),
     }));
-  }, [baseCurrency, extras, hidden, titles, savedWidths, resizing]);
+  }, [baseCurrency, extras, hidden, titles, savedWidths, resizing, priceHistory]);
   const lastRealCol = cols.length - 1;
   const letterOf = (id: BuiltinId) => {
     const i = cols.findIndex((c) => c.id === id);
@@ -624,6 +643,10 @@ export function SheetGrid({
       if (total != null) return String(total);
       return col.id === "description" ? "TOTAL" : "";
     }
+    if (col.kind === "ref") {
+      const entry = refEntry(line, col, priceHistory);
+      return entry ? String(entry.price) : "";
+    }
     return line ? rawValue(line, col) : "";
   };
 
@@ -642,8 +665,8 @@ export function SheetGrid({
     return cellRaw(cursor.r, cursor.c);
   })();
 
-  // Every cell but the row numbers: Total KG / Total Amount take a typed value too.
-  const isEditableCol = (c: number) => cols[c].kind !== "index" && !(lockTotals && cols[c].kind === "computed");
+  // Every cell but row numbers and reference-only columns: Total KG / Total Amount take a typed value too.
+  const isEditableCol = (c: number) => cols[c].kind !== "index" && cols[c].kind !== "ref" && !(lockTotals && cols[c].kind === "computed");
   const isEditable = (r: number, c: number) =>
     !readOnly && r !== totalRowIndex && isEditableCol(c);
 
@@ -823,7 +846,7 @@ export function SheetGrid({
   };
   const startTitleEdit = (c: number) => {
     const col = cols[c];
-    if (readOnly || !col) return;
+    if (readOnly || !col || col.kind === "ref") return;
     setTitleEdit({
       c,
       value: col.builtin ? col.label : (extras.find((x) => x.key === col.key)?.name ?? ""),
@@ -1037,6 +1060,10 @@ export function SheetGrid({
         return;
       }
       const col = cols[op === "left" ? range.c1 : range.c2];
+      if (col.kind === "ref") {
+        toast.info("Reference columns stay at the end and are excluded from PDF/Excel.");
+        return;
+      }
       const key = newColumnKey(extras);
       const next = extras.slice();
       if (col.kind === "extra") {
@@ -1160,13 +1187,15 @@ export function SheetGrid({
   ) =>
     formatRows((line, r) => {
       let l = line;
-      for (let c = range.c1; c <= range.c2; c++)
+      for (let c = range.c1; c <= range.c2; c++) {
+        if (cols[c].kind === "ref") continue;
         l = withFmt(
           l,
           cols[c].id,
           fn(l.fmt?.[cols[c].id] ?? {}, r, c),
           replace,
         );
+      }
       return l;
     });
 
@@ -1380,6 +1409,8 @@ export function SheetGrid({
       e.preventDefault();
       clearRange(range);
     } else if (e.key === "Escape") {
+      // Closing a menu or the painter keeps the cells; otherwise Esc leaves them (nav-shortcuts.ts).
+      if (menu || painter) e.preventDefault();
       setMenu(null);
       setPainter(null);
       select(sel);
@@ -1605,7 +1636,25 @@ export function SheetGrid({
     handlers.current = {
       down: onCellDown,
       enter: onCellEnter,
-      dbl: (r, c) => startEdit(r, c),
+      dbl: (r, c) => {
+        const col = cols[c];
+        if (col?.kind === "ref") {
+          const entry = refEntry(lineAt(r), col, priceHistory);
+          if (!entry) return;
+          if (readOnly || lockTotals) {
+            toast.info(lockTotals ? "Switch to the customer sheet to apply a reference price." : "Read only.");
+            return;
+          }
+          const cur = lineAt(r);
+          if (!cur) return;
+          const next = lines.slice();
+          next[r] = { ...cur, unit_price: entry.price, price_overridden: true };
+          onChange(next);
+          toast.success(`Applied ${fmtMoney(entry.price)} from ${entry.ref}.`);
+          return;
+        }
+        startEdit(r, c);
+      },
       context: onCellContext,
       rowDown: onRowDown,
       rowEnter: onRowEnter,
@@ -1924,6 +1973,7 @@ export function SheetGrid({
         <input
           ref={barRef}
           aria-label="Formula bar"
+          data-excel-cells
           className="min-w-0 flex-1 px-2.5 py-1.5 text-[14px] outline-none read-only:text-slate-500 selection:bg-[#c6c6c6] selection:text-[#1f1f1f]"
           style={FONT}
           value={formulaBarText}
@@ -1953,6 +2003,8 @@ export function SheetGrid({
       <div
         ref={gridRef}
         tabIndex={0}
+        data-excel-grid
+        data-excel-cells
         role="grid"
         aria-label="Quotation lines"
         aria-rowcount={rowCount + 1}
@@ -2042,17 +2094,20 @@ export function SheetGrid({
                 1
               </th>
               {cols.map((c, i) => {
-                const titled = true; // every column title can be typed over
+                const isRef = c.kind === "ref";
+                const titled = !isRef; // every standard/extra column title can be typed over
                 return (
                   <th
                     key={c.id}
                     // A click (not mousedown) so the browser's own focus handling can't blur the new input.
                     onClick={() =>
-                      titleEdit?.c !== i && (finishEditing(), startTitleEdit(i))
+                      titled && titleEdit?.c !== i && (finishEditing(), startTitleEdit(i))
                     }
                     className={cn(
                       "relative h-[26px] truncate border-r border-b px-1.5 text-[14px] font-bold",
-                      "border-[#bfbfbf] bg-[#f2f2f2] text-[#1f1f1f]",
+                      isRef
+                        ? "border-[#cbd5e1] bg-[#f8fafc] text-[12px] font-semibold text-[#64748b] italic"
+                        : "border-[#bfbfbf] bg-[#f2f2f2] text-[#1f1f1f]",
                       titled && !readOnly && "cursor-text hover:bg-[#e6f2ea]",
                       c.align === "right"
                         ? "text-right"
@@ -2063,9 +2118,11 @@ export function SheetGrid({
                       filters[c.id] && "pr-6",
                     )}
                     title={
-                      titled && !readOnly
-                        ? `${c.label || "Empty column"} · click to type a title`
-                        : c.label
+                      isRef
+                        ? `${c.label} — reference only (not included in PDF or Excel)`
+                        : titled && !readOnly
+                          ? `${c.label || "Empty column"} · click to type a title`
+                          : c.label
                     }
                   >
                     {titleEdit?.c === i ? (
@@ -2165,6 +2222,7 @@ export function SheetGrid({
                   hidden={hiddenRows.has(r)}
                   filtered={filtering}
                   header={header}
+                  priceHistory={priceHistory}
                   h={handlers}
                 />
               );
@@ -2178,7 +2236,7 @@ export function SheetGrid({
         className="flex items-stretch border-t border-[#c8c8c8] bg-[#f3f3f3] text-[12px] text-[#444]"
         style={FONT}
       >
-        <div className="scroll-thin flex min-w-0 items-stretch overflow-x-auto">
+        <div className="scroll-thin flex min-w-0 items-stretch overflow-x-auto" data-sheet-tabs>
           {sheetNames.map((name, i) =>
             renaming?.i === i ? (
               <input
@@ -2204,6 +2262,9 @@ export function SheetGrid({
               <button
                 key={i}
                 type="button"
+                data-sheet-tab={name}
+                data-key={name.trim().charAt(0).toUpperCase()}
+                data-active={i === activeSheet}
                 onClick={() => onSelectSheet(i)}
                 onDoubleClick={() =>
                   !readOnly && setRenaming({ i, value: name })
@@ -2592,6 +2653,7 @@ type RowProps = {
   /** A filter is on: row numbers turn blue, like Excel. */
   filtered: boolean;
   header: QuoteHeader;
+  priceHistory: PriceHistory | null;
   h: { current: Handlers };
 };
 
@@ -2673,6 +2735,7 @@ const SheetRow = memo(function SheetRow({
   hidden,
   filtered,
   header,
+  priceHistory,
   h,
 }: RowProps) {
   // Merged cells: the first cell spans to its `merge` column; the cells it covers aren't drawn.
@@ -2722,6 +2785,7 @@ const SheetRow = memo(function SheetRow({
         const mirrored = editing != null && editing.source === "bar" && within(editing.c);
         const f = isTotal ? undefined : line?.fmt?.[col.id];
         let content = "";
+        const ref = !isTotal ? refEntry(line, col, priceHistory) : null;
         if (isTotal && totals) {
           const total = totalFor(col.id, totals);
           if (col.id === "description") content = "TOTAL";
@@ -2732,6 +2796,8 @@ const SheetRow = memo(function SheetRow({
                 : col.id === "total_weight"
                   ? fmtWeight(total)
                   : fmtMoney(total);
+        } else if (col.kind === "ref") {
+          content = ref ? fmtMoney(ref.price) : "";
         } else if (line) {
           content =
             col.kind === "index" ? String(r + 1) : displayValue(line, col);
@@ -2769,11 +2835,15 @@ const SheetRow = memo(function SheetRow({
             onDoubleClick={() => h.current.dbl(r, c)}
             onContextMenu={(e) => h.current.context(r, c, e)}
             title={
-              typedTotal && line
-                ? `Typed value (calculated: ${col.id === "total_weight" ? fmtWeight(calcWeight(line)) : fmtMoney(calcAmount(line))}). Clear the cell to calculate it again.`
-                : overridden
-                  ? `Manual price${autoPrice != null ? ` (automatic: ${fmtMoney(autoPrice)})` : ""}`
-                  : undefined
+              col.kind === "ref"
+                ? ref
+                  ? `${ref.ref}${ref.date ? ` · ${ref.date}` : ""} (reference only — excluded from PDF/Excel; double-click to apply)`
+                  : "No previous price found for this item"
+                : typedTotal && line
+                  ? `Typed value (calculated: ${col.id === "total_weight" ? fmtWeight(calcWeight(line)) : fmtMoney(calcAmount(line))}). Clear the cell to calculate it again.`
+                  : overridden
+                    ? `Manual price${autoPrice != null ? ` (automatic: ${fmtMoney(autoPrice)})` : ""}`
+                    : undefined
             }
             style={{
               ...cellStyle(f, selFill),
@@ -2788,6 +2858,7 @@ const SheetRow = memo(function SheetRow({
                   ? "text-center"
                   : "text-left",
               col.kind === "index" && "text-[#7f7f7f]",
+              col.kind === "ref" && !selFill && "bg-[#f8fafc] text-[#64748b] italic blur-[0.35px] transition-[filter,color] hover:text-[#334155] hover:blur-none",
               isTotal && "border-t border-t-[#7f7f7f] font-bold",
               selFill && "border-r-[#ababab] border-b-[#ababab] bg-[#c6c6c6]",
               inFill &&

@@ -10,6 +10,8 @@ import { ConfirmDialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/field";
 import { EmptyState } from "@/components/ui/page-header";
 import { Pagination } from "@/components/ui/pagination";
+import { LoadingOverlay } from "@/components/ui/loading-overlay";
+import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { CUSTOMER_PAGE_SIZES, type CustomerFilters } from "@/lib/customers/filters";
 import type { CustomerRow } from "@/lib/supabase/database.types";
@@ -24,6 +26,8 @@ export function CustomersView({ rows: initialRows, total, filters, loadError }: 
   const router = useRouter();
   const pathname = usePathname();
   const [pending, startTransition] = useTransition();
+  /** The page is changing because of typing in the search box (no blocking loader then). */
+  const [typing, setTyping] = useState(false);
 
   // Local copy so an edit shows instantly; re-synced whenever the server sends new rows.
   const [rows, setRows] = useState(initialRows);
@@ -46,6 +50,7 @@ export function CustomersView({ rows: initialRows, total, filters, loadError }: 
     if (Number(merged.page) > 1) params.set("page", String(merged.page));
     if (Number(merged.size) !== 50) params.set("size", String(merged.size));
     const qs = params.toString();
+    setTyping("q" in patch);
     startTransition(() => router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false }));
   };
 
@@ -85,6 +90,7 @@ export function CustomersView({ rows: initialRows, total, filters, loadError }: 
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-slate-400" />
               <Input id="cust-search" value={search} onChange={(e) => onSearch(e.target.value)} placeholder="Name, contact, phone, email or address…" className="pl-9" />
+              {pending && typing ? <RingSpinner size={16} className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500" label="Searching" /> : null}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -106,7 +112,7 @@ export function CustomersView({ rows: initialRows, total, filters, loadError }: 
             <Button variant="outline" onClick={() => setImportOpen(true)}>
               <FileUp /> Import Excel
             </Button>
-            <Button onClick={() => setForm({ kind: "create" })}>
+            <Button onClick={() => setForm({ kind: "create" })} data-shortcut="n" aria-keyshortcuts="N">
               <Plus /> Add customer
             </Button>
           </div>
@@ -114,6 +120,7 @@ export function CustomersView({ rows: initialRows, total, filters, loadError }: 
 
         {loadError ? <p className="m-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{loadError}</p> : null}
 
+        {pending && !typing ? <LoadingOverlay /> : null}
         <div className={cn("scroll-thin overflow-x-auto transition-opacity", pending && "opacity-60")}>
           {rows.length === 0 ? (
             <EmptyState

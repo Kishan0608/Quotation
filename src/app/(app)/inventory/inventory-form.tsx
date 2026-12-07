@@ -122,7 +122,7 @@ export function InventoryForm({ mode, baseCurrency, onClose, onSaved }: Props) {
           <Field label="Quantity" htmlFor="f-qty" error={errors.stock_qty}>
             <Input id="f-qty" inputMode="decimal" value={form.stock_qty} onChange={(e) => set("stock_qty", e.target.value)} className="num" />
           </Field>
-          <Field label="Actual weight" htmlFor="f-actual" error={errors.actual_weight}>
+          <Field label="Actual thickness" htmlFor="f-actual" error={errors.actual_weight}>
             <Input id="f-actual" value={form.actual_weight} onChange={(e) => set("actual_weight", e.target.value)} maxLength={100} placeholder="e.g. 5.5-5.6MM" />
           </Field>
         </div>

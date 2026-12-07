@@ -185,6 +185,45 @@ export type QuotationItemRow = {
   amount: number;
 };
 
+export type LoadingRow = {
+  id: string;
+  loading_no: number;
+  series: string;
+  title: string;
+  party: string;
+  loading_date: string | null;
+  customer_name: string;
+  client_info: string;
+  client_info_2: string;
+  shipping_line: string;
+  container_type: string;
+  consignee: string;
+  invoice_no: string;
+  invoice_date: string | null;
+  bl_no: string;
+  payment_term: string;
+  terms: string;
+  shipped_per: string;
+  notify: string;
+  description: string;
+  currency: import("../loading/types").LoadingCurrency;
+  usd_rate: number | null;
+  usd_amount: number | null;
+  items_total_override: number | null;
+  items: import("../loading/types").LoadingItem[];
+  containers: import("../loading/types").LoadingContainer[];
+  charges: import("../loading/types").LoadingCharge[];
+  sheets: import("../loading/workbook").Workbook | null;
+  items_total: number;
+  grand_total: number;
+  quotation_id: string | null;
+  source_file: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type LoadingInsert = Omit<LoadingRow, "id" | "created_at" | "updated_at">;
+
 export type DashboardSummary = {
   inventory: {
     items: number;
@@ -207,6 +246,7 @@ export type Database = {
       >;
       inventory_items: Table<InventoryItemRow, InventoryItemInsert>;
       customers: Table<CustomerRow, CustomerInsert>;
+      loadings: Table<LoadingRow, LoadingInsert>;
       quotations: Table<QuotationRow, Partial<QuotationRow> & { customer_name: string }>;
       quotation_items: Table<
         QuotationItemRow,
