@@ -9,6 +9,8 @@ describe("the price's source and the red lines", () => {
     assert.equal(priceFromText(item()), "Last given · FPP257");
     assert.equal(priceFromText(item({ price_from: "china" })), "China price");
     assert.equal(priceFromText(item({ price: null, price_from: "none" })), "NO PRICE");
+    assert.equal(priceFromText(item({ price_from: "china_file", price_ref: undefined })), "Uploaded China file's price");
+    assert.equal(priceFromText(item({ price_from: "file", price_ref: "QT-0012" })), "Uploaded file · QT-0012");
   });
   it("no price = red; empty rows are left out", () => {
     assert.equal(needsPrice(item({ price: null, price_from: "none" })), true);

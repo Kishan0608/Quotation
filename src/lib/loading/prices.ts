@@ -58,20 +58,25 @@ export function priceBook(sheets: { ref: string; items: { description: string; l
 }
 
 /**
- * The client's price for each line (the user's rule): the price this client was given last time
- * for the item; an item the client never had takes the quotation's price; without either the
- * price stays empty and the line is red. A party billed at the China price (`chinaPrice`) gets
- * the China file's price. Prices typed on the loading are never replaced.
+ * The client's price for each line (the user's rule, 2026-12-08: "every price comes from the Excel
+ * I upload, from nowhere else"): the uploaded China file's own price (its RMB/PCS); a line the file
+ * gives no price takes the uploaded quotation's (`quotation`: only files uploaded on this loading);
+ * without that too the price stays empty and the line is red. Never the party's earlier loadings,
+ * the saved quotations or the inventory for a file's line: those only show beside Sheet1 (Prev.
+ * Loading / Prev. Quote). Prices typed on the loading are never replaced.
+ * `stock`: the lines typed or picked from the inventory (no file of their own): the uploaded
+ * quotation's price, else the inventory's (their china_price, "China price").
  */
-export function applyClientPrices(items: LoadingItem[], books: { last: PriceBook; quotation: PriceBook }, chinaPrice = false): LoadingItem[] {
-  return items.map((i) => {
+export function applyClientPrices(items: LoadingItem[], quotation: PriceBook, stock?: ReadonlySet<number>): LoadingItem[] {
+  return items.map((i, k) => {
     if (i.price_from === "typed") return i;
-    if (chinaPrice && i.china_price != null) return { ...i, price: i.china_price, price_from: "china", price_ref: undefined };
-    const key = itemKey(i.description, i.length);
-    const last = books.last.get(key);
-    if (last) return { ...i, price: last.price, price_from: "last", price_ref: last.ref };
-    const quoted = books.quotation.get(key);
-    if (quoted) return { ...i, price: quoted.price, price_from: "quotation", price_ref: quoted.ref };
-    return { ...i, price: null, price_from: "none", price_ref: undefined };
+    const own = i.china_price != null && i.china_price > 0 ? i.china_price : null;
+    const quoted = quotation.get(itemKey(i.description, i.length));
+    const fromQuote = quoted ? { ...i, price: quoted.price, price_from: "quotation" as const, price_ref: quoted.ref } : null;
+    const none = { ...i, price: null, price_from: "none" as const, price_ref: undefined };
+    if (stock?.has(k)) return fromQuote ?? (own != null ? { ...i, price: own, price_from: "china" as const, price_ref: undefined } : none);
+    // A line priced from the inventory earlier keeps saying so ("china"); a file's line is "china_file".
+    if (own != null) return { ...i, price: own, price_from: i.price_from === "china" ? "china" : "china_file", price_ref: undefined };
+    return fromQuote ?? none;
   });
 }

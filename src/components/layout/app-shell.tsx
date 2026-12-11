@@ -45,6 +45,9 @@ export function AppShell({ user, companyName, children }: { user: ShellUser; com
   const [open, setOpen] = useState(false);
   // The keyboard levels: sidebar (first), page, Excel sheets, cells; Esc steps out one level.
   const keys = useKeyLevels(MAIN_NAV);
+  // The page a sidebar link was pointed at (mouse, touch or Tab): its data is fetched in full ahead
+  // of the click, so the page opens at once (production only; Next skips prefetching in dev).
+  const [warm, setWarm] = useState<string | null>(null);
 
   // Close the mobile drawer after navigating.
   const [lastPath, setLastPath] = useState(pathname);
@@ -79,6 +82,10 @@ export function AppShell({ user, companyName, children }: { user: ShellUser; com
           <Link
             key={item.href}
             href={item.href}
+            prefetch={!active && (warm === item.href || pointed) ? true : null}
+            onMouseEnter={() => setWarm(item.href)}
+            onTouchStart={() => setWarm(item.href)}
+            onFocus={() => setWarm(item.href)}
             aria-current={active ? "page" : undefined}
             aria-keyshortcuts={shortcutKey(item.label)}
             aria-label={slim ? item.label : undefined}

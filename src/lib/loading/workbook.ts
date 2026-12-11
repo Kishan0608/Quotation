@@ -506,8 +506,9 @@ export function display(v: Value, fmt?: string): string {
   if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
   if (typeof v === "string") return fmt && /mmm/i.test(fmt) && /^\d{4}-\d{2}-\d{2}$/.test(v) ? formatDate(v) : v;
   if (!fmt || fmt === "General") return String(Math.round(v * 1e9) / 1e9);
-  const yuan = fmt.includes("￥") ? "￥" : "";
   const body = fmt.split(";")[0];
+  // The currency sign in front of the number: "￥"#,##0.00, "$"#,##0 (总货值 on the China files).
+  const yuan = /^[^0#?]*?([$￥¥€£])/.exec(body)?.[1] ?? (fmt.includes("￥") ? "￥" : "");
   const dec = /0\.(0+)/.exec(body)?.[1].length ?? 0;
   const grouped = /#,##/.test(body);
   const text = round(Math.abs(v), dec).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: grouped });

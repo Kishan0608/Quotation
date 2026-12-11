@@ -1,5 +1,4 @@
 import { chargeLabel, chargePct, computeLoading, containersText } from "./calc";
-import { itemKey } from "./prices";
 import { sheet1Layout, sheet1Virtual } from "./sheet1";
 import { shiftSheet } from "./sheet-ops";
 import { TEMPLATE } from "./template";
@@ -156,6 +155,45 @@ const BY_RATE = /(E\$?\d+\s*\/\s*)([\d.]+)/i;
 const usdWords = (total: number, rate: number) => `=TEXT(ROUND(E${total}/${num6(rate)},0),"0")&" ONLY."`;
 /** A USD party's ACT INV is in USD (its total says so): no RMB rate on it. */
 const isUsdAct = (act: WbSheet) => /USD/i.test(vText(act, `B${totalRowOf(act) ?? 40}`));
+
+/** ACT INV's USD Amount when it is a fixed figure ("45646 ONLY.", no formula), else null. */
+export function fixedUsdAmount(wb: Workbook | null | undefined): number | null {
+  const act = wb ? sheetOf(wb, ACT) : undefined;
+  const at = act ? usdAmountCell(act) : null;
+  const c = act && at ? act.cells[at] : undefined;
+  if (!c || c.f != null) return null;
+  const m = String(c.v ?? "").trim().match(/^([\d,]+(?:\.\d+)?)\s*ONLY\.?$/i);
+  return m ? Number(m[1].replace(/,/g, "")) : null;
+}
+
+/**
+ * The China file's goods value (总货值) as the loading's USD Amount, a fixed figure as on the user's
+ * files (the user, 2026-12-08; 145 of the 156 saved loadings with a China file have ACT INV's USD
+ * Amount = its 总货值): it doesn't follow the rate or the total. INVOICE's USD Amount shows ACT
+ * INV's. A USD party's ACT INV is in USD and its USD Amount is its own total (all 31 saved): it stays.
+ */
+export function withGoodsValue(wb: Workbook, usd: number): Workbook {
+  const found = sheetOf(wb, ACT);
+  const at = found ? usdAmountCell(found) : null;
+  if (!found || !at || isUsdAct(found) || !(usd > 0)) return wb;
+  const act: WbSheet = { ...found, cells: { ...found.cells } };
+  put(act, at, { v: `${Math.round(usd)} ONLY.` }, S.label);
+  return {
+    sheets: wb.sheets.map((s) => {
+      if (s.name === ACT) return act;
+      const u = s.name === "INVOICE" ? rowOf(s, /^USD\s*AMOUNT/i) : null;
+      if (!u) return s;
+      const inv: WbSheet = { ...s, cells: { ...s.cells } };
+      put(inv, `B${u}`, { f: `='${ACT}'!${at}` }, { font: "Century Gothic", size: 10, b: true });
+      return inv;
+    }),
+  };
+}
+/** Whether the goods value can go in: ACT INV has a USD Amount row and is not a USD party's. */
+export const takesGoodsValue = (wb: Workbook | null | undefined) => {
+  const act = wb ? sheetOf(wb, ACT) : undefined;
+  return Boolean(act && usdAmountCell(act) && !isUsdAct(act));
+};
 
 /** A "1 USD = RMB" rate cell from before (the label in G, the rate in H), or null. */
 function oldRateCell(act: WbSheet): string | null {
@@ -427,242 +465,200 @@ const PL_LINK_RE = /^=\s*Sheet1![A-H]\d+(?:\s*\+\s*Sheet1![A-H]\d+)*\s*$/i;
 const PL_END_A = /^(?:Packing|Total\s*Cont|Quantity|USD\s*Amount|RMB\s*Amount|E\.?\s*&\.?\s*O\.?\s*E)/i;
 const PL_COLS = ["B", "C", "D", "E", "F", "G", "H"];
 
-/**
- * The Packing List's lines from Sheet1, by formula so they follow Sheet1: the item, its total KG
- * and its pieces. Each party's own layout stays as on its files: the product heading under
- * PRODUCT DESCRIPTION ("M.S B/W PIPE FITTINGS"), the N/M row the lines start on, the sums row,
- * "Packing: IN BULK". A TOT PCS layout gets a line per Sheet1 line; a QTY/CONT layout (a column per
- * container) a line per item with each container's pieces in its column. The quantity line takes
- * this loading's pieces. Lines typed on the sheet itself are never replaced.
- */
-export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers" | "items" | "loading_date">): Workbook {
-  const pl0 = sheetOf(wb, "Packing List");
-  if (!pl0) return wb;
-
-  // The heading row (MARKS & No's | PRODUCT DESCRIPTION | QNTY IN KGS | TOT PCS or QTY/CONT ...).
+/** The table under the heading (MARKS & No's | PRODUCT DESCRIPTION ...): its first line row and the row under its lines. */
+function tableRows(sheet: WbSheet): { hr: number; start: number; stop: number } | null {
   let hr = 14;
   for (let r = 8; r <= 20; r++) {
-    if (/PRODUCT\s*DESCRIPTION/i.test(vText(pl0, `B${r}`)) || /^MARKS/i.test(vText(pl0, `A${r}`).trim())) {
+    if (/PRODUCT\s*DESCRIPTION/i.test(vText(sheet, `B${r}`)) || /^MARKS/i.test(vText(sheet, `A${r}`).trim())) {
       hr = r;
       break;
     }
   }
-  const heads = ["C", "D", "E", "F", "G", "H"].map((col) => ({ col, text: vText(pl0, `${col}${hr}`).toUpperCase() }));
-  const kgCol = heads.find((h) => /KG|WEIGHT/.test(h.text))?.col ?? "C";
-  const perCont = heads.filter((h) => /QTY\s*\/\s*CONT/.test(h.text)).map((h) => h.col);
-  const pcsCol = perCont.length ? null : (heads.find((h) => /PCS|PIECES/.test(h.text))?.col ?? "D");
-
   // The first line: the N/M row just under the heading (a product heading may sit above it).
   let start = hr + 1;
   for (let r = hr + 1; r <= hr + 3; r++) {
-    if (vText(pl0, `A${r}`).trim().toUpperCase() === "N/M") {
+    if (vText(sheet, `A${r}`).trim().toUpperCase() === "N/M") {
       start = r;
       break;
     }
   }
   // The row under the lines: the sums (TOTAL) row, or else packing / containers / quantity.
-  let stop: number | null = null;
-  for (let r = start; r <= start + 150 && stop == null; r++) {
-    const sums = PL_COLS.some((col) => /^=\s*SUM\(/i.test(pl0.cells[`${col}${r}`]?.f ?? ""));
-    if (sums || vText(pl0, `B${r}`).toUpperCase().includes("TOTAL") || PL_END_A.test(vText(pl0, `A${r}`).trim())) stop = r;
+  for (let r = start; r <= start + 150; r++) {
+    const sums = PL_COLS.some((col) => /^=\s*SUM\(/i.test(sheet.cells[`${col}${r}`]?.f ?? ""));
+    if (sums || /TOTAL/i.test(vText(sheet, `B${r}`)) || PL_END_A.test(vText(sheet, `A${r}`).trim())) return r > start ? { hr, start, stop: r } : null;
   }
-  if (stop == null || stop <= start) return wb;
-
-  // Lines typed on the sheet stay: only blank rows, N/M and the panel's own Sheet1 lines are redone.
-  let hadLinks = false;
-  for (let r = start; r < stop; r++) {
-    for (const col of ["A", ...PL_COLS]) {
-      const c = pl0.cells[`${col}${r}`];
-      if (!c || (c.f == null && (c.v == null || c.v === ""))) continue;
-      if (col === "A" && !c.f && String(c.v).trim().toUpperCase() === "N/M") continue;
-      if (c.f && PL_LINK_RE.test(c.f)) {
-        hadLinks = true;
-        continue;
-      }
-      return wb;
-    }
-  }
-
-  // Sheet1's lines (empty lines left out); on a QTY/CONT layout one line per item over the containers.
-  type Line = { name: number; kg: number[]; pcs: Map<string, number[]> };
-  const lines: Line[] = [];
-  const byItem = new Map<string, Line>();
-  sheet1Layout(doc).blocks.forEach((block, ci) =>
-    block.entries.forEach((e, k) => {
-      if (!e.item.description.trim()) return;
-      const r1 = block.first + k;
-      const col = perCont.length ? perCont[Math.min(ci, perCont.length - 1)] : pcsCol!;
-      // One line per size (and length) over all the containers, as the user wants it: the Packing
-      // List shows no thickness or weight a piece, so those never split a line (its KGS adds up
-      // each container's own TOTAL KG, so it stays exact).
-      const key = perCont.length ? `${itemKey(e.item.description, e.item.length)}|${e.item.length.trim().toUpperCase()}` : `${ci}:${k}`;
-      let line = byItem.get(key);
-      if (!line) {
-        line = { name: r1, kg: [], pcs: new Map() };
-        byItem.set(key, line);
-        lines.push(line);
-      }
-      line.kg.push(r1);
-      line.pcs.set(col, [...(line.pcs.get(col) ?? []), r1]);
-    }),
-  );
-  if (!lines.length && !hadLinks) return wb;
-
-  // Room for the lines (one blank line under the last), added inside the table so its sums grow.
-  let out = wb;
-  const room = stop - start;
-  const need = lines.length < room ? room : lines.length + 1;
-  if (need > room) out = shiftSheet(out, "Packing List", { axis: "r", at: stop - 1, count: need - room });
-  const end = stop + (need - room);
-  const pl = sheetOf(out, "Packing List")!;
-  const sheet: WbSheet = { ...pl, cells: { ...pl.cells } };
-
-  const left: CellStyle = { font: "Century Gothic", size: 10, h: "left" };
-  const qtyCols = perCont.length ? perCont : [pcsCol!];
-  for (let r = start; r < end; r++) for (const col of ["B", kgCol, ...qtyCols]) put(sheet, `${col}${r}`, null);
-  lines.forEach((line, i) => {
-    const r = start + i;
-    if (i === 0) put(sheet, `A${r}`, { v: "N/M" }, left);
-    put(sheet, `B${r}`, { f: `=Sheet1!A${line.name}` }, left);
-    put(sheet, `${kgCol}${r}`, { f: `=${line.kg.map((x) => `Sheet1!E${x}`).join("+")}` }, { font: "Century Gothic", size: 10, h: "right", fmt: "#,##0.00" });
-    for (const [col, rows] of line.pcs) put(sheet, `${col}${r}`, { f: `=${rows.map((x) => `Sheet1!D${x}`).join("+")}` }, { font: "Century Gothic", size: 10, h: "right", fmt: "#,##0" });
-  });
-
-  // A "Total:" row adds up every column of the lines (the template's); a sums row keeps its own sums.
-  if (vText(sheet, `B${end}`).toUpperCase().includes("TOTAL")) {
-    for (const col of [...new Set([kgCol, ...qtyCols, "C", "D", "E"])]) put(sheet, `${col}${end}`, { f: `=SUM(${col}${start}:${col}${end - 1})` });
-  }
-  // Quantity: this loading's pieces (an old figure such as "34064PCS ONLY." was the last shipment's).
-  const qtyRow = rowOf(sheet, /^Quantity/i, end);
-  if (qtyRow && lines.length && !sheet.cells[`B${qtyRow}`]?.f) {
-    const was = vText(sheet, `B${qtyRow}`).trim();
-    const pcs = qtyCols.map((col) => `SUM(${col}${start}:${col}${end - 1})`).join("+");
-    if (/\d[\d,]*\s*PCS/i.test(was)) put(sheet, `B${qtyRow}`, { f: `=TEXT(${pcs},"0")&"PCS ONLY."` });
-    else if (!was) put(sheet, `B${qtyRow}`, { v: "AS ABOVE" }, { font: "Century Gothic", size: 10, b: true });
-  }
-
-  return { sheets: out.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) };
+  return null;
 }
 
-/** An INVOICE cell the panel made from Sheet1 (or its own QNTY × UNIT PRICE). */
-const INV_OWN = (f: string) => /^=[\s()+\-*/.,\d]*(?:Sheet1![A-H]\d+[\s()+\-*/.,\d]*)+$/i.test(f) || (/^=\s*(?:IF|ROUND)\(/i.test(f) && /Sheet1!/i.test(f)) || /^=\s*[C-H]\d+\s*\*\s*[C-H]\d+\s*$/i.test(f);
+/** Rows of the INVOICE / Packing List table from the N/M row, as on a new loading's sheets. */
+const TABLE_ROWS = 7;
+/** The template's amount of an empty row (=IF(OR(C15="",D15=""),"",C15*D15)): blank while the row is. */
+const BLANK_AMT = /^=\s*IF\(\s*OR\(/i;
 
 /**
- * The INVOICE's lines from Sheet1 (the user, 2026-12-07), in the file's own layout: the product
- * heading, the N/M row, "Total Value in USD", Total Cont / Quantity / USD Amount stay. QNTY IN PCS
- * = Sheet1 QTY (QNTY IN KGS: its TOTAL KG); UNIT PRICE = RMB/PCS ÷ the loading's USD rate (the
- * rate typed into ACT INV); AMT IN USD = QNTY × UNIT PRICE. One line per size and price over the
- * containers. Lines typed on the INVOICE itself are never replaced; no USD rate: left as it is.
+ * The INVOICE / Packing List / Performa table as on a new loading's sheets (the user, 2026-12-08:
+ * "just 7 rows then the total"; 2026-12-10: "Performa the same 7 rows in the middle"): 7 rows from
+ * the N/M row (the Performa has none: from the row under the heading), or the lines typed in and one
+ * blank row under them. The empty rows beyond are taken out as Excel's Delete Row does: the totals
+ * move up, their sums follow. All 190 saved Performa sheets had rows 15-38 empty and the total on 39;
+ * the template's has 15-21 and 22.
  */
-export function syncInvoiceLines(wb: Workbook, doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "usd_rate">): Workbook {
-  const inv0 = sheetOf(wb, "INVOICE");
-  if (!inv0) return wb;
-  const rate = rateOf(wb) ?? doc.usd_rate;
-  if (rate == null || !(rate > 1)) return wb;
-  const r6 = String(num6(rate));
-
-  let hr = 14;
-  for (let r = 8; r <= 20; r++) {
-    if (/PRODUCT\s*DESCRIPTION/i.test(vText(inv0, `B${r}`)) || /^MARKS/i.test(vText(inv0, `A${r}`).trim())) {
-      hr = r;
-      break;
-    }
+function compactTable(wb: Workbook, name: "INVOICE" | "Packing List" | "Performa"): Workbook {
+  const s = sheetOf(wb, name);
+  const t = s ? tableRows(s) : null;
+  if (!s || !t) return wb;
+  let last = t.start - 1;
+  for (let r = t.start; r < t.stop; r++) {
+    const used = ["A", ...PL_COLS].some((col) => {
+      const c = s.cells[`${col}${r}`];
+      if (!c) return false;
+      if (c.f != null) return !BLANK_AMT.test(c.f);
+      if (c.v == null || String(c.v).trim() === "") return false;
+      return !(col === "A" && r === t.start && String(c.v).trim().toUpperCase() === "N/M");
+    });
+    if (used) last = r;
   }
-  const head = (col: string) => vText(inv0, `${col}${hr}`).toUpperCase();
-  const cols = ["C", "D", "E", "F", "G", "H"];
-  const qtyCol = cols.find((c) => /QNTY|QTY|QUANTITY/.test(head(c))) ?? "C";
-  const byKg = /KG/.test(head(qtyCol));
-  const priceCol = cols.find((c) => /PRICE|RATE/.test(head(c))) ?? "D";
-  const amtCol = cols.find((c) => /AMT|AMOUNT|VALUE/.test(head(c))) ?? "E";
-
-  let start = hr + 1;
-  for (let r = hr + 1; r <= hr + 3; r++) {
-    if (vText(inv0, `A${r}`).trim().toUpperCase() === "N/M") {
-      start = r;
-      break;
-    }
-  }
-  let stop: number | null = null;
-  for (let r = start; r <= start + 150 && stop == null; r++) {
-    const sums = PL_COLS.some((col) => /^=\s*SUM\(/i.test(inv0.cells[`${col}${r}`]?.f ?? ""));
-    if (sums || /TOTAL/i.test(vText(inv0, `B${r}`)) || PL_END_A.test(vText(inv0, `A${r}`).trim())) stop = r;
-  }
-  if (stop == null || stop <= start) return wb;
-
-  let hadOwn = false;
-  for (let r = start; r < stop; r++) {
-    for (const col of ["A", ...PL_COLS]) {
-      const c = inv0.cells[`${col}${r}`];
-      if (!c || (c.f == null && (c.v == null || c.v === ""))) continue;
-      if (col === "A" && !c.f && String(c.v).trim().toUpperCase() === "N/M") continue;
-      if (c.f && INV_OWN(c.f)) {
-        hadOwn = true;
-        continue;
-      }
-      return wb;
-    }
-  }
-
-  // Sheet1's lines, one per size and price over the containers (empty lines and unpriced ones left out).
-  type Line = { name: number; rows: number[] };
-  const lines: Line[] = [];
-  const byKey = new Map<string, Line>();
-  sheet1Layout(doc).blocks.forEach((block) =>
-    block.entries.forEach((e, k) => {
-      if (!e.item.description.trim() || e.item.price == null) return;
-      const r1 = block.first + k;
-      const key = `${itemKey(e.item.description, e.item.length)}|${e.item.length.trim().toUpperCase()}|${e.item.price}`;
-      const line = byKey.get(key);
-      if (line) line.rows.push(r1);
-      else {
-        const next = { name: r1, rows: [r1] };
-        byKey.set(key, next);
-        lines.push(next);
-      }
-    }),
-  );
-  if (!lines.length && !hadOwn) return wb;
-
-  let out = wb;
-  const room = stop - start;
-  const need = lines.length < room ? room : lines.length + 1;
-  if (need > room) out = shiftSheet(out, "INVOICE", { axis: "r", at: stop - 1, count: need - room });
-  const end = stop + (need - room);
-  const inv = sheetOf(out, "INVOICE")!;
-  const sheet: WbSheet = { ...inv, cells: { ...inv.cells } };
-
-  const left: CellStyle = { font: "Century Gothic", size: 10, h: "left" };
-  const num = (fmt: string): CellStyle => ({ font: "Century Gothic", size: 10, h: "right", fmt });
-  for (let r = start; r < end; r++) for (const col of ["B", qtyCol, priceCol, amtCol]) put(sheet, `${col}${r}`, null);
-  const add = (col: string, rows: number[]) => rows.map((x) => `Sheet1!${col}${x}`).join("+");
-  lines.forEach((line, i) => {
-    const r = start + i;
-    if (i === 0) put(sheet, `A${r}`, { v: "N/M" }, left);
-    put(sheet, `B${r}`, { f: `=Sheet1!A${line.name}` }, left);
-    if (byKg) {
-      const kg = add("E", line.rows);
-      put(sheet, `${qtyCol}${r}`, { f: `=${kg}` }, num("#,##0.00"));
-      put(sheet, `${priceCol}${r}`, { f: `=IF((${kg})=0,0,ROUND((${add("F", line.rows)})/${r6}/(${kg}),4))` }, num("0.0000"));
-    } else {
-      put(sheet, `${qtyCol}${r}`, { f: `=${add("D", line.rows)}` }, num("#,##0"));
-      put(sheet, `${priceCol}${r}`, { f: `=ROUND(Sheet1!C${line.name}/${r6},4)` }, num("0.0000"));
-    }
-    put(sheet, `${amtCol}${r}`, { f: `=${qtyCol}${r}*${priceCol}${r}` }, num("#,##0.00"));
-  });
-
-  // The total: its SUM grows with the rows added inside the table; a "Total" row without one gets it.
-  if (!sheet.cells[`${amtCol}${end}`]?.f && /TOTAL/i.test(vText(sheet, `B${end}`))) put(sheet, `${amtCol}${end}`, { f: `=SUM(${amtCol}${start}:${amtCol}${end - 1})` });
-  // USD Amount: the total in words, as ACT INV writes it ("26340 ONLY."), when the file left it empty.
-  const usdRow = rowOf(sheet, /^USD\s*AMOUNT/i, end);
-  if (usdRow && lines.length && sheet.cells[`${amtCol}${end}`]?.f && !vText(sheet, `B${usdRow}`).trim() && !sheet.cells[`B${usdRow}`]?.f) {
-    put(sheet, `B${usdRow}`, { f: `=TEXT(ROUND(${amtCol}${end},0),"0")&" ONLY."` }, { font: "Century Gothic", size: 10, b: true });
-  }
-  return { sheets: out.sheets.map((sh) => (sh.name === "INVOICE" ? sheet : sh)) };
+  const keep = Math.max(TABLE_ROWS, last - t.start + 2);
+  const extra = t.stop - t.start - keep;
+  return extra > 0 ? shiftSheet(wb, name, { axis: "r", at: t.start + keep, count: -extra }) : wb;
 }
 
-/** The Packing List's and the INVOICE's lines from Sheet1 (after Sheet1, the containers or the rate changed). */
+/** The Packing List without the lines the panel wrote there before (cells showing Sheet1), its table 7 rows. */
+function clearPackingLines(wb: Workbook): Workbook {
+  const pl0 = sheetOf(wb, "Packing List");
+  const t = pl0 ? tableRows(pl0) : null;
+  if (!pl0 || !t) return wb;
+  const sheet: WbSheet = { ...pl0, cells: { ...pl0.cells } };
+  for (let r = t.start; r < t.stop; r++) for (const col of PL_COLS) if (PL_LINK_RE.test(sheet.cells[`${col}${r}`]?.f ?? "")) put(sheet, `${col}${r}`, null);
+  return compactTable({ sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) }, "Packing List");
+}
+
+/**
+ * A saved loading as it opens: no item lines on the INVOICE / Packing List (the panel's earlier ones
+ * cleared) and the INVOICE's USD Amount showing ACT INV's. The Packing List's quantity stays as saved
+ * (FPP290's file says 34064PCS where its lines add up to 34452): it follows Sheet1 once a line changes.
+ */
+export const withoutPanelLines = (wb: Workbook): Workbook => withLooks(compactTable(syncInvoiceLines(clearPackingLines(wb)), "Performa"));
+
+/**
+ * The Packing List has NO item lines, as on all the user's files (the user, 2026-12-08: "no items
+ * shows here", for the INVOICE too; this replaces the lines from Sheet1 of 2026-12-07). Lines the
+ * panel made before (cells showing Sheet1) are cleared; anything typed on the sheet stays, and so do
+ * the product heading, N/M, the sums row and "Packing: IN BULK". The quantity line takes this
+ * loading's pieces from Sheet1's total (an old figure such as "34064PCS ONLY." was the last shipment's).
+ */
+export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers" | "items" | "loading_date">): Workbook {
+  const pl0 = sheetOf(clearPackingLines(wb), "Packing List");
+  if (!pl0) return wb;
+  const t = tableRows(pl0);
+  const sheet: WbSheet = { ...pl0, cells: { ...pl0.cells } };
+
+  // Quantity: "NNNNPCS ONLY." (the last shipment's, or the panel's sum of its old lines) -> this loading's.
+  const qtyRow = rowOf(sheet, /^Quantity/i, t?.stop ?? 1);
+  const q = qtyRow ? sheet.cells[`B${qtyRow}`] : undefined;
+  const oldPcs = q?.f ? /^=\s*TEXT\(\s*SUM\(.*PCS ONLY\./i.test(q.f) : /^\s*\d[\d,]*\s*PCS/i.test(vText(sheet, `B${qtyRow}`));
+  if (qtyRow && oldPcs && doc.items.some((i) => i.description.trim())) put(sheet, `B${qtyRow}`, { f: `=TEXT(Sheet1!D${sheet1Layout(doc).grandRow},"0")&"PCS ONLY."` });
+  return { sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) };
+}
+
+/**
+ * An INVOICE cell the panel made from Sheet1 (or its own QNTY × UNIT PRICE), or the template's
+ * empty-row amount (=IF(OR(C15="",D15=""),"",C15*D15), blank while the row is).
+ */
+const INV_OWN = (f: string) =>
+  /^=[\s()+\-*/.,\d]*(?:Sheet1![A-H]\d+[\s()+\-*/.,\d]*)+$/i.test(f) ||
+  (/^=\s*(?:IF|ROUND)\(/i.test(f) && /Sheet1!/i.test(f)) ||
+  /^=\s*[C-H]\d+\s*\*\s*[C-H]\d+\s*$/i.test(f) ||
+  /^=\s*IF\(\s*OR\(\s*[C-H]\d+\s*=\s*""\s*,\s*[C-H]\d+\s*=\s*""\s*\)\s*,\s*""\s*,\s*[C-H]\d+\s*\*\s*[C-H]\d+\s*\)\s*$/i.test(f);
+
+/**
+ * The INVOICE has NO item lines, as on all the user's files (the user, 2026-12-08; this replaces the
+ * lines from Sheet1 of 2026-12-07): a line the panel made before (a row with cells showing Sheet1) is
+ * cleared; rows typed on the INVOICE stay. Its USD Amount, when empty or the panel's words of its own
+ * total (0 without lines), shows ACT INV's: the China file's 总货值 once a China file is uploaded.
+ */
+export function syncInvoiceLines(wb0: Workbook): Workbook {
+  const old = sheetOf(wb0, "INVOICE");
+  if (!old) return wb0;
+  const t0 = tableRows(old);
+  const cleared: WbSheet = { ...old, cells: { ...old.cells } };
+  if (t0) {
+    for (let r = t0.start; r < t0.stop; r++) {
+      if (!PL_COLS.some((col) => /Sheet1!/i.test(cleared.cells[`${col}${r}`]?.f ?? ""))) continue;
+      for (const col of PL_COLS) if (INV_OWN(cleared.cells[`${col}${r}`]?.f ?? "")) put(cleared, `${col}${r}`, null);
+    }
+  }
+  // Its table 7 rows (the totals and the words under it move up with it).
+  const wb = compactTable({ sheets: wb0.sheets.map((sh) => (sh.name === "INVOICE" ? cleared : sh)) }, "INVOICE");
+  const inv0 = sheetOf(wb, "INVOICE")!;
+  const t = tableRows(inv0);
+  const sheet: WbSheet = { ...inv0, cells: { ...inv0.cells } };
+  const amtCol = (t && ["C", "D", "E", "F", "G", "H"].find((c) => /AMT|AMOUNT|VALUE/.test(vText(inv0, `${c}${t.hr}`).toUpperCase()))) || "E";
+  const usdRow = rowOf(sheet, /^USD\s*AMOUNT/i, t?.stop ?? 1);
+  const usdCell = usdRow ? sheet.cells[`B${usdRow}`] : undefined;
+  const ownWords = t ? `=TEXT(ROUND(${amtCol}${t.stop},0),"0")&" ONLY."` : null;
+  const actSheet = sheetOf(wb, ACT);
+  const actUsd = actSheet ? usdAmountCell(actSheet) : null;
+  if (usdRow && actUsd && ((!vText(sheet, `B${usdRow}`).trim() && !usdCell?.f) || (ownWords != null && usdCell?.f === ownWords))) {
+    put(sheet, `B${usdRow}`, { f: `='${ACT}'!${actUsd}` }, { font: "Century Gothic", size: 10, b: true });
+  }
+  return { sheets: wb.sheets.map((sh) => (sh.name === "INVOICE" ? sheet : sh)) };
+}
+
+/** A heading label of the details block (Consignee:, Date:, Invoice No:, Payment Term:, ...): bold text ending in ":". */
+const isHeadLabel = (c: WbCell | undefined) => !!c?.s?.b && typeof c.v === "string" && /:\s*$/.test(c.v);
+
+/**
+ * The details block's heading labels the same size. On all 190 loadings ACT INV, INVOICE and the
+ * Packing List have "Payment Term:" at size 9 and the other labels at 10, so it looked lighter (the
+ * user, 2026-12-08: "make payment term dark too"). A label smaller than most of them is raised to
+ * their size. Nothing else about it changes, and the values beside the labels stay as they are.
+ */
+export function withEvenLabels(wb: Workbook): Workbook {
+  let changed = false;
+  const sheets = wb.sheets.map((sh) => {
+    if (!(INVOICE_SHEETS as readonly string[]).includes(sh.name)) return sh;
+    const at: string[] = [];
+    for (let r = 6; r <= 14; r++) for (const col of ["A", "C"]) if (isHeadLabel(sh.cells[`${col}${r}`]) && sh.cells[`${col}${r}`].s?.size) at.push(`${col}${r}`);
+    const tally = new Map<number, number>();
+    for (const a of at) tally.set(sh.cells[a].s!.size!, (tally.get(sh.cells[a].s!.size!) ?? 0) + 1);
+    const [size, most] = [...tally].sort((x, y) => y[1] - x[1] || y[0] - x[0])[0] ?? [0, 0];
+    const low = at.filter((a) => sh.cells[a].s!.size! < size);
+    if (most < 2 || !low.length) return sh;
+    changed = true;
+    const cells = { ...sh.cells };
+    for (const a of low) cells[a] = { ...cells[a], s: { ...cells[a].s, size } };
+    return { ...sh, cells };
+  });
+  return changed ? { sheets } : wb;
+}
+
+/** A dollar sign in a number format: "$", [$$-409], \$ or a bare $ (not the [$¥-804] kind). */
+const DOLLAR = /\[\$\$[^\]]*\]|"\$"|\\\$|(?<!\[)\$/g;
+
+/**
+ * ACT INV's "Total CNF Value in RMB" without a "$" in front (the user, 2026-12-08: "why dollars
+ * before the RMB amount?"). The user's files give that cell Excel's Accounting "$" format on all
+ * 155 RMB loadings. It keeps the Accounting look (aligned, double underline) without the sign. A USD
+ * party's total ("in USD") keeps its "$".
+ */
+export function withoutDollarOnRmb(wb: Workbook): Workbook {
+  const act = sheetOf(wb, ACT);
+  const total = act ? totalRowOf(act) : null;
+  const cell = act && total ? act.cells[`E${total}`] : undefined;
+  const fmt = cell?.s?.fmt;
+  if (!act || !total || !cell || !fmt || !/RMB/i.test(vText(act, `B${total}`)) || !fmt.match(DOLLAR)) return wb;
+  const sheet: WbSheet = { ...act, cells: { ...act.cells, [`E${total}`]: { ...cell, s: { ...cell.s, fmt: fmt.replace(DOLLAR, "") } } } };
+  return { sheets: wb.sheets.map((sh) => (sh.name === ACT ? sheet : sh)) };
+}
+
+/** How the sheets look, as the user wants them: the labels one size, no "$" on an RMB total. */
+const withLooks = (wb: Workbook): Workbook => withoutDollarOnRmb(withEvenLabels(wb));
+
+/** The Packing List and the INVOICE after Sheet1, the containers or the rate changed (no item lines on them). */
 export function syncSheetLines(wb: Workbook, doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "usd_rate">): Workbook {
-  return syncInvoiceLines(syncPackingList(wb, doc), doc);
+  // The Performa's table 7 rows too (2026-12-10), as the INVOICE's and the Packing List's.
+  return withLooks(compactTable(syncInvoiceLines(syncPackingList(wb, doc)), "Performa"));
 }
 
 /**

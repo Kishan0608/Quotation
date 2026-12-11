@@ -1,3 +1,5 @@
+import { itemMoreCols, joinCells, withKindFromNote } from "./item-cells";
+
 /** One item line found in an uploaded enquiry list: the item text and the quantity (if any). */
 export type ImportCandidate = {
   /** The line as read (shown to the user). */
@@ -95,6 +97,7 @@ export function parseTable(rows: string[][]): ImportCandidate[] {
   let codeCol = -1;
   let noteCol = -1;
   let wtCol = -1;
+  let itemMore: number[] = [];
   for (let r = 0; r < Math.min(rows.length, 20) && header < 0; r++) {
     const cells = rows[r].map(clean);
     const i = cells.findIndex((c) => ITEM_HEAD.test(c));
@@ -105,6 +108,12 @@ export function parseTable(rows: string[][]): ImportCandidate[] {
     codeCol = cells.findIndex((c, k) => k !== i && CODE_HEAD.test(c));
     noteCol = cells.findIndex((c, k) => k !== i && NOTE_HEAD.test(c));
     wtCol = cells.findIndex((c, k) => k !== i && WT_HEAD.test(c));
+    // The item over more cells (the user, 2026-12-08: ITEM over 2" | FLANGE 30#): the columns right
+    // after it under the same (merged) heading, an empty one inside the table, or another item
+    // heading (SIZE | DESCRIPTION).
+    const headed = [qtyCol, codeCol, noteCol, wtCol].filter((k) => k >= 0);
+    const last = cells.reduce((m, c, k) => (c ? k : m), i);
+    itemMore = itemMoreCols(cells, i, last, ITEM_HEAD).filter((k) => !headed.includes(k));
   }
   const out: ImportCandidate[] = [];
   if (header < 0) {
@@ -115,10 +124,15 @@ export function parseTable(rows: string[][]): ImportCandidate[] {
     return out;
   }
   for (const row of rows.slice(header + 1)) {
-    const item = clean(row[itemCol]);
-    if (!item || SKIP.test(item)) continue;
+    const joined = joinCells([itemCol, ...itemMore].map((k) => clean(row[k])));
+    // A second heading line under a merged one (SIZE | DESCRIPTION) is not an item, nor a title
+    // merged across the whole row (it reads as the same text in every cell).
+    if (!joined || SKIP.test(joined) || ITEM_HEAD.test(clean(row[itemCol]))) continue;
+    const filled = row.map(clean).filter(Boolean);
+    if (filled.length > 1 && filled.every((c) => c === filled[0])) continue;
     const code = codeCol >= 0 ? clean(row[codeCol]) : "";
-    const note = noteCol >= 0 ? clean(row[noteCol]) : "";
+    // "2"" with NOTE "Q235 (Flange 150#)": the kind goes to the item.
+    const { item, note } = withKindFromNote(joined, noteCol >= 0 ? clean(row[noteCol]) : "");
     const text = [code, item, note].filter(Boolean).join(" ");
     const qty = qtyCol >= 0 ? readNumber(clean(row[qtyCol])) : null;
     const weight = wtCol >= 0 ? readNumber(clean(row[wtCol])) : null;

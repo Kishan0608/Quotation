@@ -8,7 +8,6 @@ import { authorize, type ActionResult } from "@/lib/auth/dal";
 import type { CustomerPick } from "@/lib/customers/schema";
 import { applyCustomerSearch } from "@/lib/data/customers";
 import { dbErrorMessage } from "@/lib/data/errors";
-import { escapeLike } from "@/lib/data/like";
 import { existingLoadingRefs, lastPartyLoading, listParties, nextLoadingNo, partyLines, partyShipmentStats } from "@/lib/data/loadings";
 import { billedAtChinaPrice, guessParty, titleCode, titleMarkWords } from "@/lib/loading/defaults";
 import { loadingCode } from "@/lib/loading/code";
@@ -248,53 +247,3 @@ export async function loadingStart(file?: {
   return { ok: true, data: { parties: parties.map(({ party, title, customer_name }) => ({ party, title, customer_name })), nextNo, guess, customer } };
 }
 
-export type QuotationPick = { id: string; quote_no: string; customer_name: string; quote_date: string; grand_total: number; currency: string };
-
-/** Quotations by number or customer, newest first (the "Add from quotation" box). */
-export async function searchQuotationsForLoading(q: unknown): Promise<ActionResult<QuotationPick[]>> {
-  const auth = await authorize();
-  if (!auth.ok) return auth;
-  const text = z.string().trim().max(60).safeParse(q ?? "");
-  let query = auth.supabase.from("quotations").select("id, quote_no, customer_name, quote_date, grand_total, currency");
-  for (const term of (text.success ? text.data : "").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 4)) {
-    query = query.ilike("search_text", `%${escapeLike(term)}%`);
-  }
-  const { data, error } = await query.order("created_at", { ascending: false }).limit(15);
-  if (error) return { ok: false, error: dbErrorMessage(error) };
-  return { ok: true, data: (data ?? []) as QuotationPick[] };
-}
-
-export type QuotationLineForLoading = { description: string; length: string; price: number; qty: number; weight_kg: number | null; china_price: number | null; actual_weight: string };
-
-/** A quotation's lines (the customer's sheets) for a loading. */
-export async function quotationForLoading(id: unknown): Promise<ActionResult<{ id: string; quoteNo: string; customer: string; lines: QuotationLineForLoading[] }>> {
-  const auth = await authorize();
-  if (!auth.ok) return auth;
-  const parsed = uuidSchema.safeParse(id);
-  if (!parsed.success) return { ok: false, error: "Invalid quotation." };
-  const [{ data: q, error }, { data: items }] = await Promise.all([
-    auth.supabase.from("quotations").select("id, quote_no, customer_name").eq("id", parsed.data).maybeSingle(),
-    auth.supabase.from("quotation_items").select("description, remarks, unit_price, qty, unit_weight_kg, base_price, actual_weight, position").eq("quotation_id", parsed.data).order("position"),
-  ]);
-  if (error) return { ok: false, error: dbErrorMessage(error) };
-  if (!q) return { ok: false, error: "The quotation was not found." };
-  return {
-    ok: true,
-    data: {
-      id: q.id,
-      quoteNo: q.quote_no,
-      customer: q.customer_name,
-      lines: (items ?? [])
-        .filter((i) => i.description.trim())
-        .map((i) => ({
-          description: i.description,
-          length: i.remarks ?? "",
-          price: Number(i.unit_price),
-          qty: Number(i.qty),
-          weight_kg: i.unit_weight_kg == null ? null : Number(i.unit_weight_kg),
-          china_price: i.base_price == null ? null : Number(i.base_price),
-          actual_weight: i.actual_weight ?? "",
-        })),
-    },
-  };
-}

@@ -1,14 +1,23 @@
 import "server-only";
 import { z } from "zod";
 import type { PickerItem } from "@/lib/inventory/types";
-import { AI_MODEL, AI_RESPONSE_SCHEMA, buildCatalog, resolveRequests, systemInstruction, textRequests } from "./ai-prompt";
+import { AI_MODELS, AI_RESPONSE_SCHEMA, buildCatalog, isFlash, resolveRequests, systemInstruction, textRequests } from "./ai-prompt";
 import { aiAnswerSchema, resolveRows, toImportRows, type AiLine } from "./ai-rows";
 import { geminiTurn, retryAfterMs, waitFor } from "./gemini-limit";
 import { excelRows, extractCandidates, IMPORT_MAX_ROWS, type ImportKind } from "./extract";
 import { matchCandidates, type ImportRow } from "./match";
 import type { ImportCandidate } from "./parse-lines";
 
-const ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${AI_MODEL}:generateContent`;
+const endpoint = (model: string) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+/**
+ * The models asked in turn when Google is busy (5xx), a model is over its quota (429), hangs, or the
+ * connection drops: the user's order (AI_MODELS: 3.8 Flash, 3.6 Flash, 3.5 Flash Lite, 3.1 Flash
+ * Lite), then the Lite ones again. Two busy answers in a row used to drop a photo to OCR (minutes,
+ * and a poorer read); on 2026-12-08 the Flash models were busy every time.
+ */
+const ASK_MODELS = [...AI_MODELS, ...AI_MODELS.filter((m) => !isFlash(m))];
+/** A try of a Flash model that hangs this long goes to the next model (a busy one hangs, up to 45 s and more). */
+const FLASH_TRY_MS = 20_000;
 /**
  * The whole AI read, retries included; after that the standard reader takes over. Text and tables
  * get longer (the standard reader is instant for them); a PDF or photo leaves time for OCR.
@@ -82,8 +91,9 @@ async function documentRequests(buf: Buffer, kind: ImportKind, mime: string): Pr
 }
 
 /**
- * One request to Gemini, in its turn under the free tier's per-minute limit; one retry when it is
- * busy (after the wait Google asks for) or the network drops.
+ * One request to Gemini, in its turn under the free tier's per-minute limit; once more after the
+ * wait Google asks for when the limit is hit (429), and the next model of ASK_MODELS when it is
+ * busy or the network drops.
  */
 async function ask(key: string, system: string, parts: Part[], signal: AbortSignal): Promise<AiLine[]> {
   const body = JSON.stringify({
@@ -97,19 +107,35 @@ async function ask(key: string, system: string, parts: Part[], signal: AbortSign
       maxOutputTokens: 32_768,
     },
   });
-  for (let attempt = 0; ; attempt++) {
-    const retry = attempt === 0 && !signal.aborted;
+  let waited429 = false;
+  for (let k = 0; ; ) {
+    const model = ASK_MODELS[k];
+    const next = k + 1 < ASK_MODELS.length && !signal.aborted ? ASK_MODELS[k + 1] : null;
     let res: Response;
     try {
       await geminiTurn(signal);
-      res = await fetch(ENDPOINT, { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body, signal });
+      const trySignal = isFlash(model) && next ? AbortSignal.any([signal, AbortSignal.timeout(FLASH_TRY_MS)]) : signal;
+      res = await fetch(endpoint(model), { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body, signal: trySignal });
     } catch (e) {
-      if (retry && !signal.aborted) continue;
+      if (next && !signal.aborted) {
+        console.warn(`import: AI ${model}: ${e instanceof Error && e.name === "TimeoutError" ? `no answer in ${FLASH_TRY_MS / 1000} s` : "no connection"}, trying ${next}`);
+        k++;
+        await waitFor(next === model ? 800 : 0, signal);
+        continue;
+      }
       throw e;
     }
-    if ((res.status === 429 || res.status >= 500) && retry) {
-      const wait = res.status === 429 ? await retryAfterMs(res) : (await res.body?.cancel(), 1500);
-      await waitFor(wait, signal);
+    if (res.status === 429 && !next && !waited429 && !signal.aborted) {
+      waited429 = true;
+      await waitFor(await retryAfterMs(res), signal);
+      continue;
+    }
+    if ((res.status >= 500 || res.status === 429) && next) {
+      await res.body?.cancel().catch(() => undefined);
+      console.warn(`import: AI ${model}: HTTP ${res.status}, trying ${next}`);
+      k++;
+      // Another model at once; the same one again after a moment.
+      await waitFor(next === model ? 1_500 : 0, signal);
       continue;
     }
     if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);

@@ -27,7 +27,7 @@ import { LoadingOverlay } from "@/components/ui/loading-overlay";
 import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import { DEFAULT_SORT, PAGE_SIZES, type InventoryFilters, type InventorySort } from "@/lib/inventory/filters";
-import { fmtMoney, fmtQty, fmtWeight } from "@/lib/format";
+import { fmtDateTime, fmtMoney, fmtQty, fmtWeight } from "@/lib/format";
 import type { InlineField } from "@/lib/inventory/schema";
 import type { InventoryItemRow } from "@/lib/supabase/database.types";
 import { deleteInventoryItems, updateInventoryField } from "./actions";
@@ -210,17 +210,20 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
               }
             />
           ) : (
-            <table className="w-full min-w-[860px] text-sm">
+            <table className="w-full min-w-[1100px] text-sm">
               <thead className="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500">
                 <tr className="border-b border-slate-200">
                   {/* Shares of the width, so the columns spread evenly instead of bunching on the right. */}
-                  {sortHeader("Items", "description", "w-[24%] pl-4")}
-                  {sortHeader("Wt (kg)", "weight", "w-[11%] pr-3 text-right")}
-                  {sortHeader(`Price/pc (${baseCurrency})`, "price", "w-[13%] pr-3 text-right")}
-                  {sortHeader("Quantity", "quantity", "w-[11%] pr-3 text-right")}
-                  <th className="w-[16%] py-2.5 pr-2 pl-10 font-medium">Actual thickness</th>
-                  <th className="w-[15%] py-2.5 pr-2 pl-4 font-medium">Note / Length</th>
-                  <th className="w-[10%] px-3 py-2.5 text-right font-medium">
+                  {sortHeader("Items", "description", "w-[22%] pl-4")}
+                  {sortHeader("Wt (kg)", "weight", "w-[8%] pr-3 text-right")}
+                  {sortHeader(`Price/pc (${baseCurrency})`, "price", "w-[10%] pr-3 text-right")}
+                  {sortHeader("Quantity", "quantity", "w-[8%] pr-3 text-right")}
+                  <th className="w-[12%] py-2.5 pr-2 pl-10 font-medium">Actual thickness</th>
+                  <th className="w-[11%] py-2.5 pr-2 pl-4 font-medium">Note / Length</th>
+                  {/* When the item was added and last changed (the user, 2026-12-08). */}
+                  {sortHeader("Created", "added", "w-[10%] pl-3")}
+                  {sortHeader("Updated", "updated", "w-[10%] pl-3")}
+                  <th className="w-[9%] px-3 py-2.5 text-right font-medium">
                     <span className="sr-only">Actions</span>
                   </th>
                 </tr>
@@ -246,6 +249,8 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
                     <td className="py-1.5 pr-1 pl-2 text-xs">
                       <InlineCell kind="text" align="left" label="Note / Length" editable value={row.note} display={row.note ?? ""} onSave={(v) => saveField(row, "note", v)} />
                     </td>
+                    <td className="num py-1.5 pr-2 pl-3 text-xs whitespace-nowrap text-slate-600">{fmtDateTime(row.created_at) || "—"}</td>
+                    <td className="num py-1.5 pr-2 pl-3 text-xs whitespace-nowrap text-slate-600">{fmtDateTime(row.updated_at) || "—"}</td>
                     <td className="px-3 py-1.5">
                       <div className="flex justify-end gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
                         <Button variant="ghost" size="icon-sm" title="Edit" aria-label={`Edit ${row.description}`} onClick={() => setForm({ kind: "edit", item: row })}>
@@ -268,7 +273,7 @@ export function InventoryView({ rows: initialRows, total, loadError, filters, ba
                     Page totals
                   </td>
                   <td className="num px-3 py-2.5 text-right">{fmtQty(pageQty)}</td>
-                  <td colSpan={3} />
+                  <td colSpan={5} />
                 </tr>
               </tfoot>
             </table>

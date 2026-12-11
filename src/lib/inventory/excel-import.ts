@@ -1,5 +1,6 @@
 import type { CellValue, Workbook, Worksheet } from "exceljs";
 import { parseNumber } from "../format";
+import { itemColsAround, joinCells, withKindFromNote } from "../import/item-cells";
 import type { ColumnChoice } from "../import/sheet-columns";
 import { cleanActualWeight, cleanNote, cleanSupplierText } from "./clean-text";
 import { inventoryItemSchema, MAX_IMPORT_ROWS, type InventoryInput } from "./schema";
@@ -43,8 +44,9 @@ const HEADER_RULES: [Field, RegExp][] = [
   // "Particulars" is how Indian price lists title it (2026-6-4 GROUP WISE ITEM.xlsx).
   ["description", /^(items?|description|item\s*name|item\s*description|particulars?|product|size|specification)$/i],
   ["weight_kg", /^(wt|weight)(\s*(in)?\s*kgs?)?(\s*\/\s*pcs?)?$|^unit\s*w(eigh)?t/i],
-  // "QTY /PCS" is a quantity, not a price per piece.
-  ["unit_price", /^(rm[bp]|cny|price|rate|unit\s*price)(\s*\/\s*pcs?)?$|^(?!qty|quantity).*\/\s*pcs$/i],
+  // "QTY /PCS" is a quantity, not a price per piece. MIN PRICE: a price list's lowest supplier price
+  // (PLATE_FLANGE_Q235_PRICE_LIST.xlsx, 2026-12-08: MIN PRICE, then each supplier's own column).
+  ["unit_price", /^(rm[bp]|cny|price|rate|unit\s*price|(min(imum)?|best|final|net|lowest)\s*(price|rate))(\s*\/\s*pcs?)?$|^(?!qty|quantity).*\/\s*pcs$/i],
   ["stock_qty", /^(qty|quantity|stock|pcs|nos)(\s*\/\s*pcs)?$/i],
   // Loading charges are not imported; the column only helps find the unlabeled actual weight.
   ["loading", /^loading\s*charges?\W*$/i],
@@ -127,6 +129,25 @@ export function detectInventoryColumns(workbook: Workbook): InventoryColumns[] {
   });
 }
 
+const DESCRIPTION_HEAD = HEADER_RULES.find(([f]) => f === "description")![1];
+
+/**
+ * The item's columns (1 = A): the chosen one, back to the first cell of a merged heading over it
+ * and on over the cells after it under that heading, an empty one inside the table, or another
+ * item heading (SIZE | SPECIFICATION). Columns chosen for other fields are never taken.
+ */
+function descriptionCols(ws: Worksheet, chosen: InventoryColumns): number[] {
+  const col = chosen.columns.description!;
+  const header = ws.getRow(chosen.headerRow);
+  const heads = Array.from({ length: Math.max(ws.columnCount, col) }, (_, i) => text(header.getCell(i + 1).value));
+  const last = heads.reduce((m, h, i) => (h ? i : m), col - 1);
+  const others = new Set(Object.entries(chosen.columns).flatMap(([f, c]) => (f !== "description" && c ? [c - 1] : [])));
+  const cols = itemColsAround(heads, col - 1, last, DESCRIPTION_HEAD);
+  // Stop at a column another field took (the AI or the user may have picked it).
+  const end = cols.findIndex((c) => others.has(c));
+  return (end < 0 ? cols : cols.slice(0, end)).map((c) => c + 1);
+}
+
 /**
  * Turns every row of the chosen columns (default: what the headers say) into a validated
  * inventory item, sheet after sheet.
@@ -142,6 +163,7 @@ export function parseInventoryWorkbook(workbook: Workbook, choices?: InventoryCo
   for (const chosen of sheets) {
     const ws = workbook.getWorksheet(chosen.sheet)!;
     const actualIsUnlabeled = Boolean(chosen.actualUnlabeled);
+    const itemCols = descriptionCols(ws, chosen);
 
     for (let r = chosen.headerRow + 1; r <= ws.rowCount; r++) {
       const row = ws.getRow(r);
@@ -150,8 +172,9 @@ export function parseInventoryWorkbook(workbook: Workbook, choices?: InventoryCo
         return c ? cellToValue(row.getCell(c).value) : null;
       };
 
-      const rawDescription = get("description");
-      if (rawDescription == null || String(rawDescription).trim() === "") continue; // blank / totals row
+      // The item over its cells: SIZE merged over 2" | Flange 150# is "2" Flange 150#".
+      const rawDescription = joinCells(itemCols.map((c) => text(row.getCell(c).value)));
+      if (rawDescription === "") continue; // blank / totals row
       if (rows.length >= MAX_IMPORT_ROWS) {
         truncated = true;
         break;
@@ -164,8 +187,10 @@ export function parseInventoryWorkbook(workbook: Workbook, choices?: InventoryCo
       // them; those rows have no numbers at all.
       if (weight == null && price == null && qty == null) continue;
 
-      const description = cleanSupplierText(String(rawDescription));
-      const rawNote = get("note");
+      // "2"" with NOTE "Q235 (Flange 150#)": the kind goes to the item.
+      const named = withKindFromNote(rawDescription, text(chosen.columns.note ? row.getCell(chosen.columns.note).value : null));
+      const description = cleanSupplierText(named.item);
+      const rawNote = chosen.columns.note ? named.note || null : null;
       let rawActual = get("actual_weight");
       if (actualIsUnlabeled && !/\d.*MM/i.test(String(rawActual ?? ""))) rawActual = null;
 

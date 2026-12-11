@@ -215,8 +215,7 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
     assert.equal(get(wb, "Performa").cells.A26?.v, "Quantity:");
   });
 
-  it("Packing List automatically mirrors Sheet1 items (Description, QNTY IN KGS, TOT PCS) and totals", async () => {
-    const { sheet1Virtual } = await import("./sheet1");
+  it("a new loading's Packing List and INVOICE have no item lines, as on the user's files (2026-12-08)", async () => {
     const doc = {
       ...newLoading({ loadingNo: 290, date: "2026-12-05", rate: 7.1 }),
       usd_rate: 7.1,
@@ -224,12 +223,53 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
       items: [{ description: "610X6.35MM", weight_kg: 100, price: 450, qty: 500, length: "COMMERCIAL", actual_weight: "5.7-6.0MM", container: 0 }],
     };
     const wb = buildInvoiceSheets(doc);
-    const ev = evaluate(wb, [sheet1Virtual(doc)]);
-    assert.equal(ev("Packing List", "B15"), "610X6.35MM");
-    assert.equal(ev("Packing List", "C15"), 50000);
-    assert.equal(ev("Packing List", "D15"), 500);
-    assert.equal(ev("Packing List", "C22"), 50000);
-    assert.equal(ev("Packing List", "D22"), 500);
+    for (const name of ["Packing List", "INVOICE"]) {
+      const s = get(wb, name);
+      for (let r = 15; r <= 21; r++) for (const c of "BCDE") assert.equal(s.cells[`${c}${r}`]?.v ?? null, null, `${name} ${c}${r}`);
+      assert.equal(Object.values(s.cells).some((c) => /Sheet1!/i.test(c.f ?? "")), false, `${name}: nothing from Sheet1`);
+    }
+  });
+
+  // As on all 190 saved loadings: the Performa's table 15-38 empty, "Total Value in USD:" on row 39 (2026-12-10).
+  const savedPerforma = (extra: WbSheet["cells"] = {}): Workbook => ({
+    sheets: [
+      sheet("Performa", {
+        A14: { v: "MARKS & No's" },
+        B14: { v: "PRODUCT DESCRIPTION" },
+        C14: { v: "QNTY IN PCS" },
+        D14: { v: "UNIT PRICE" },
+        E14: { v: "AMT IN USD" },
+        B39: { v: "Total Value in USD:" },
+        E39: { f: "=SUM(E15:E38)" },
+        A42: { v: "Quantity:" },
+        A44: { v: "USD Amount:" },
+        B44: { f: '=TEXT(ROUND(E39,0),"0")&" ONLY."' },
+        A46: { v: "E.&.O.E" },
+        ...extra,
+      }, { rows: 50 }),
+    ],
+  });
+
+  it("a saved Performa's table goes to 7 rows (15-21), as the INVOICE's and the Packing List's; the rows below follow", async () => {
+    const { withoutPanelLines, syncSheetLines, tableTotalRow } = await import("./invoice-sheets");
+    const doc = { ...newLoading({ loadingNo: 290, date: "2026-12-05", rate: 7.1 }), usd_rate: 7.1 };
+    for (const wb of [withoutPanelLines(savedPerforma()), syncSheetLines(savedPerforma(), doc)]) {
+      const p = get(wb, "Performa");
+      assert.equal(tableTotalRow(p), 22);
+      assert.deepEqual([p.cells.B22.v, p.cells.E22.f], ["Total Value in USD:", "=SUM(E15:E21)"]);
+      assert.deepEqual([p.cells.A25?.v, p.cells.A27?.v, p.cells.A29?.v], ["Quantity:", "USD Amount:", "E.&.O.E"]);
+      assert.equal(p.cells.B27.f, '=TEXT(ROUND(E22,0),"0")&" ONLY."');
+      assert.equal(p.cells.B39, undefined);
+    }
+  });
+
+  it("a Performa line typed on row 30 stays: the table keeps every row down to it", async () => {
+    const { withoutPanelLines, tableTotalRow } = await import("./invoice-sheets");
+    const p = get(withoutPanelLines(savedPerforma({ B30: { v: "MY OWN LINE" }, C30: { v: 10 }, D30: { v: 5 }, E30: { f: "=C30*D30" } })), "Performa");
+    const row = Object.entries(p.cells).find(([, c]) => c.v === "MY OWN LINE")![0].slice(1);
+    const total = tableTotalRow(p) ?? 0;
+    assert.ok(Number(row) < total, "the typed line stays above the total");
+    assert.equal(evaluate({ sheets: [p] })("Performa", `E${total}`), 50);
   });
 });
 
@@ -290,9 +330,9 @@ describe("the party's next loading keeps its own freight line, as on its last fi
   });
 });
 
-describe("the Packing List takes its lines from Sheet1, in the party's own layout", () => {
-  // BALAJI's layout (FPP286/290): a product heading, the lines from the N/M row, a QTY/CONT column per container.
-  const balaji = (): Workbook => ({
+describe("the Packing List has no item lines, as on all the user's files (2026-12-08)", () => {
+  // BALAJI's layout (FPP286/290): a product heading, the N/M row, a QTY/CONT column per container.
+  const balaji = (extra: WbSheet["cells"] = {}): Workbook => ({
     sheets: [
       sheet("Packing List", {
         A14: { v: "MARKS & No's" },
@@ -309,6 +349,7 @@ describe("the Packing List takes its lines from Sheet1, in the party's own layou
         A42: { v: "Total Cont:" },
         A44: { v: "Quantity:" },
         B44: { v: "34064PCS ONLY." },
+        ...extra,
       }, { rows: 50 }),
     ],
   });
@@ -319,59 +360,52 @@ describe("the Packing List takes its lines from Sheet1, in the party's own layou
     items: [line("325X5.75MM", 92, 0), line("219X5.75MM", 228, 0), line("325X5.75MM", 100, 1), line("140X5MM", 350, 1)],
   };
 
-  it("a QTY/CONT layout: a line per item, each container's pieces in its column; heading, N/M, sums and quantity kept right", async () => {
+  it("no lines from Sheet1; the heading, N/M, sums and IN BULK stay; the quantity is this loading's pieces", async () => {
     const { syncPackingList } = await import("./invoice-sheets");
     const { sheet1Virtual } = await import("./sheet1");
     const wb = syncPackingList(balaji(), doc);
     const ev = evaluate(wb, [sheet1Virtual(doc)]);
     assert.equal(ev("Packing List", "B15"), "M.S B/W PIPE FITTINGS");
     assert.equal(ev("Packing List", "A16"), "N/M");
-    assert.deepEqual([ev("Packing List", "B16"), ev("Packing List", "C16"), ev("Packing List", "D16"), ev("Packing List", "E16")], ["325X5.75MM", 384, 92, 100]);
-    assert.deepEqual([ev("Packing List", "B17"), ev("Packing List", "D17"), ev("Packing List", "E17")], ["219X5.75MM", 228, null]);
-    assert.deepEqual([ev("Packing List", "B18"), ev("Packing List", "D18"), ev("Packing List", "E18")], ["140X5MM", null, 350]);
-    assert.equal(ev("Packing List", "B19"), null);
-    assert.deepEqual([ev("Packing List", "D38"), ev("Packing List", "E38")], [320, 450]);
-    assert.equal(ev("Packing List", "B40"), "IN BULK");
-    assert.equal(ev("Packing List", "B44"), "770PCS ONLY.", "this loading's pieces, not the last shipment's");
+    for (let r = 16; r <= 22; r++) for (const c of "BCDE") assert.equal(ev("Packing List", `${c}${r}`), null, `${c}${r}`);
+    // The table 7 rows from N/M (16-22), as on a new loading's sheets: the sums row 38 -> 23 (2026-12-08).
+    assert.deepEqual([get(wb, "Packing List").cells.D23.f, ev("Packing List", "D23"), ev("Packing List", "E23")], ["=SUM(D16:D22)", 0, 0]);
+    assert.equal(ev("Packing List", "B25"), "IN BULK");
+    assert.equal(ev("Packing List", "B29"), "770PCS ONLY.", "this loading's pieces, not the last shipment's");
+    assert.equal(get(wb, "Packing List").cells.B44, undefined, "nothing left at the old rows");
   });
 
-  it("the same size in both containers is one line, even when its thickness or weight a piece differs", async () => {
+  it("lines the panel wrote before (from Sheet1) are cleared, their formats kept", async () => {
     const { syncPackingList } = await import("./invoice-sheets");
-    const { sheet1Virtual } = await import("./sheet1");
-    // FPP290: 325X5.75MM is 5.2-5.5MM in container 1 and 5.2-5.3MM in container 2; 273X5.75MM 16 kg / 16.5 kg a piece.
-    const two = {
-      ...doc,
-      items: [
-        { ...line("325X5.75MM", 92, 0), weight_kg: 24 },
-        { ...line("273X5.75MM", 34, 0), weight_kg: 16 },
-        { ...line("325X5.75MM", 92, 1), weight_kg: 24, actual_weight: "5.2-5.3MM" },
-        { ...line("273X5.75MM", 58, 1), weight_kg: 16.5 },
-      ],
-    };
-    const wb = syncPackingList(balaji(), two);
-    const ev = evaluate(wb, [sheet1Virtual(two)]);
-    assert.deepEqual([ev("Packing List", "B16"), ev("Packing List", "C16"), ev("Packing List", "D16"), ev("Packing List", "E16")], ["325X5.75MM", 4416, 92, 92]);
-    assert.deepEqual([ev("Packing List", "B17"), ev("Packing List", "C17"), ev("Packing List", "D17"), ev("Packing List", "E17")], ["273X5.75MM", 1501, 34, 58]);
-    assert.equal(ev("Packing List", "B18"), null, "no second line for either size");
+    const s = { font: "Century Gothic", size: 10 };
+    const old = balaji({
+      B16: { f: "=Sheet1!A7", s },
+      C16: { f: "=Sheet1!E7+Sheet1!E12", s },
+      D16: { f: "=Sheet1!D7", s },
+      E16: { f: "=Sheet1!D12", s },
+      B17: { f: "=Sheet1!A8", s },
+      B44: { f: '=TEXT(SUM(D16:D37)+SUM(E16:E37),"0")&"PCS ONLY."' },
+    });
+    const pl = get(syncPackingList(old, doc), "Packing List");
+    for (const a of ["B16", "C16", "D16", "E16", "B17"]) assert.deepEqual(pl.cells[a], { s }, a);
+    const { sheet1Layout } = await import("./sheet1");
+    assert.equal(pl.cells.B29.f, '=TEXT(Sheet1!D' + sheet1Layout(doc).grandRow + ',"0")&"PCS ONLY."', "the pieces from Sheet1's grand total, not the old lines");
   });
 
-  it("more lines than rows: rows are added inside the table and its sums take them in", async () => {
-    const { syncPackingList } = await import("./invoice-sheets");
-    const { sheet1Virtual } = await import("./sheet1");
-    const many = { ...doc, items: Array.from({ length: 30 }, (_, i) => line(`${100 + i}X5MM`, 10, 0)) };
-    const wb = syncPackingList(balaji(), many);
-    const ev = evaluate(wb, [sheet1Virtual(many)]);
-    assert.equal(ev("Packing List", "B45"), "129X5MM");
-    assert.equal(get(wb, "Packing List").cells.D47.f, "=SUM(D16:D46)");
-    assert.equal(ev("Packing List", "D47"), 300);
-    assert.equal(ev("Packing List", "A49"), "Packing:");
+  it("a saved loading as it opens: the panel's old lines go, the quantity its file says stays (FPP290: 34064PCS)", async () => {
+    const { withoutPanelLines } = await import("./invoice-sheets");
+    const old = balaji({ B16: { f: "=Sheet1!A7" }, D16: { f: "=Sheet1!D7" } });
+    const pl = get(withoutPanelLines(old), "Packing List");
+    assert.deepEqual([pl.cells.B16, pl.cells.D16, pl.cells.B29.v], [undefined, undefined, "34064PCS ONLY."]);
   });
 
-  it("lines typed on the Packing List itself are never replaced", async () => {
+  it("lines typed on the Packing List itself stay; a quantity in words stays", async () => {
     const { syncPackingList } = await import("./invoice-sheets");
-    const typed = balaji();
-    typed.sheets[0].cells.B16 = { v: "MY OWN LINE" };
-    assert.equal(syncPackingList(typed, doc), typed);
+    const pl = get(syncPackingList(balaji({ B16: { v: "MY OWN LINE" }, C16: { v: 500 }, B44: { v: "AS ABOVE" } }), doc), "Packing List");
+    assert.deepEqual([pl.cells.B16.v, pl.cells.C16.v, pl.cells.B29.v], ["MY OWN LINE", 500, "AS ABOVE"]);
+    // Typed lines down to row 30: they all stay, with one blank row under them before the sums.
+    const many = get(syncPackingList(balaji({ B16: { v: "FIRST" }, B30: { v: "LAST" } }), doc), "Packing List");
+    assert.deepEqual([many.cells.B16.v, many.cells.B30.v, many.cells.D32.f], ["FIRST", "LAST", "=SUM(D16:D31)"]);
   });
 });
 
@@ -407,11 +441,11 @@ describe("inland and loading charges go by the containers", () => {
   });
 });
 
-describe("the INVOICE's lines from Sheet1, in USD", () => {
+describe("the INVOICE has no item lines, as on all the user's files (2026-12-08)", () => {
   // BALAJI FPP290's INVOICE: QNTY IN PCS | UNIT PRICE | AMT IN USD, "Total Value in USD:" =SUM on row 40.
-  const invoice = (rate = 6.8): Workbook => ({
+  const invoice = (extra: WbSheet["cells"] = {}): Workbook => ({
     sheets: [
-      sheet("ACT INV", { B19: { v: "FREIGHT USD 3900" }, E19: { f: `=3900*2*${rate}` }, B40: { v: "Total CNF Value in RMB:" }, E40: { f: "=SUM(E16:E39)" } }),
+      sheet("ACT INV", { B19: { v: "FREIGHT USD 3900" }, E19: { f: "=3900*2*6.8" }, B40: { v: "Total CNF Value in RMB:" }, E40: { f: "=SUM(E16:E39)" }, A46: { v: "USD Amount:" }, B46: { v: "45646 ONLY." } }),
       sheet("INVOICE", {
         A14: { v: "MARKS & No's" },
         B14: { v: "PRODUCT DESCRIPTION" },
@@ -426,37 +460,118 @@ describe("the INVOICE's lines from Sheet1, in USD", () => {
         A44: { v: "Quantity:" },
         B44: { v: "AS ABOVE" },
         A46: { v: "USD Amount:" },
+        ...extra,
       }, { rows: 50 }),
     ],
   });
-  const it2 = (description: string, price: number, qty: number, container: number) => ({ description, weight_kg: 24, price, qty, length: "COMMERCIAL", actual_weight: "5.2-5.5MM", container });
-  const doc = { ...newLoading({ loadingNo: 291, date: "2026-12-07", rate: 6.8 }), usd_rate: null, containers: [blankContainer(), blankContainer()], items: [it2("325X5.75MM", 86, 92, 0), it2("219X5.75MM", 39, 228, 0), it2("325X5.75MM", 86, 92, 1)] };
 
-  it("pieces from Sheet1, unit price = RMB/PCS ÷ the USD rate (4 decimals), amount = pieces × unit price; the total and its words", async () => {
+  it("no lines from Sheet1; the heading and N/M stay; the USD Amount shows ACT INV's (the China file's 总货值)", async () => {
     const { syncInvoiceLines } = await import("./invoice-sheets");
-    const { sheet1Virtual } = await import("./sheet1");
-    const wb = syncInvoiceLines(invoice(), doc);
-    const ev = evaluate(wb, [sheet1Virtual(doc)]);
-    assert.equal(ev("INVOICE", "B15"), "M.S B/W PIPE FITTINGS");
-    assert.deepEqual([ev("INVOICE", "A16"), ev("INVOICE", "B16"), ev("INVOICE", "C16"), ev("INVOICE", "D16")], ["N/M", "325X5.75MM", 184, 12.6471]);
-    assert.equal(Math.round((ev("INVOICE", "E16") as number) * 100) / 100, 2327.07);
-    assert.deepEqual([ev("INVOICE", "B17"), ev("INVOICE", "C17"), ev("INVOICE", "D17")], ["219X5.75MM", 228, 5.7353]);
-    assert.equal(ev("INVOICE", "B18"), null);
-    const total = Math.round((184 * 12.6471 + 228 * 5.7353) * 100) / 100;
-    assert.equal(Math.round((ev("INVOICE", "E40") as number) * 100) / 100, total);
-    assert.equal(ev("INVOICE", "B46"), `${Math.round(total)} ONLY.`);
+    const wb = syncInvoiceLines(invoice());
+    const ev = evaluate(wb);
+    assert.deepEqual([ev("INVOICE", "B15"), ev("INVOICE", "A16"), ev("INVOICE", "B16"), ev("INVOICE", "C16")], ["M.S B/W PIPE FITTINGS", "N/M", null, null]);
+    // The table 7 rows from N/M (16-22): "Total Value in USD" 40 -> 23, its sum follows (2026-12-08).
+    assert.deepEqual([ev("INVOICE", "B23"), get(wb, "INVOICE").cells.E23.f], ["Total Value in USD:", "=SUM(E14:E22)"]);
+    assert.equal(get(wb, "INVOICE").cells.B29.f, "='ACT INV'!B46");
+    assert.equal(ev("INVOICE", "B29"), "45646 ONLY.");
+    assert.equal(ev("INVOICE", "B27"), "AS ABOVE");
   });
 
-  it("a new USD rate: the unit prices follow it; lines typed on the INVOICE stay", async () => {
+  it("lines the panel wrote before are cleared (and its words of their total); the template's empty-row amounts stay", async () => {
     const { syncInvoiceLines } = await import("./invoice-sheets");
-    const { sheet1Virtual } = await import("./sheet1");
-    const first = syncInvoiceLines(invoice(), doc);
-    const act = get(first, "ACT INV");
-    const again = syncInvoiceLines({ sheets: first.sheets.map((sh) => (sh === act ? { ...act, cells: { ...act.cells, E19: { f: "=3900*2*7.1" } } } : sh)) }, doc);
-    assert.equal(evaluate(again, [sheet1Virtual(doc)])("INVOICE", "D16"), 12.1127);
-    const typed = invoice();
-    typed.sheets[1].cells.B16 = { v: "MY OWN LINE" };
-    assert.equal(syncInvoiceLines(typed, doc), typed);
+    const s = { font: "Century Gothic", size: 10 };
+    const tpl = '=IF(OR(C17="",D17=""),"",C17*D17)';
+    const old = invoice({
+      B16: { f: "=Sheet1!A7", s },
+      C16: { f: "=Sheet1!D7+Sheet1!D12", s },
+      D16: { f: "=ROUND(Sheet1!C7/6.8,4)", s },
+      E16: { f: "=C16*D16", s },
+      E17: { f: tpl },
+      B46: { f: '=TEXT(ROUND(E40,0),"0")&" ONLY."' },
+    });
+    const inv = get(syncInvoiceLines(old), "INVOICE");
+    for (const a of ["B16", "C16", "D16", "E16"]) assert.deepEqual(inv.cells[a], { s }, a);
+    assert.equal(inv.cells.E17.f, tpl);
+    assert.equal(inv.cells.B29.f, "='ACT INV'!B46");
+  });
+
+  it("lines and a USD Amount typed on the INVOICE itself stay", async () => {
+    const { syncInvoiceLines } = await import("./invoice-sheets");
+    const inv = get(syncInvoiceLines(invoice({ B16: { v: "MY OWN LINE" }, C16: { v: 184 }, E16: { f: "=C16*D16" }, B46: { v: "32212 ONLY." } })), "INVOICE");
+    assert.deepEqual([inv.cells.B16.v, inv.cells.C16.v, inv.cells.E16.f, inv.cells.B29.v], ["MY OWN LINE", 184, "=C16*D16", "32212 ONLY."]);
+  });
+});
+
+describe("the details block's labels are one size (2026-12-08: Payment Term as dark as the rest)", () => {
+  const label = (v: string, size: number) => ({ v, s: { font: "Century Gothic", size, b: true, color: "#0000FF", h: "left" as const } });
+  const value = (v: string) => ({ v, s: { font: "Book Antiqua", size: 9, h: "left" as const } });
+  // As on all 190 saved loadings: "Payment Term:" at 9, the other labels at 10, the values not bold.
+  const saved = (): Workbook => ({
+    sheets: ["ACT INV", "INVOICE", "Packing List"].map((n) =>
+      sheet(n, {
+        A7: label("Consignee:", 10),
+        A11: label("Notify Party:", 10),
+        C7: label("Date:", 10),
+        C8: label("Invoice No:", 10),
+        C9: label("B/L No:", 10),
+        C10: label("Payment Term:", 9),
+        C11: label("Terms:", 10),
+        C12: label("Shipped Per:", 10),
+        D10: value("D/A 90 DAYS"),
+        A9: { v: "SURAT, GUJARAT", s: { font: "Book Antiqua", size: 8 } },
+      }),
+    ),
+  });
+
+  it("Payment Term goes to 10 on ACT INV, INVOICE and the Packing List; its font, bold and colour stay; the values stay", async () => {
+    const { withEvenLabels, withoutPanelLines } = await import("./invoice-sheets");
+    for (const wb of [withEvenLabels(saved()), withoutPanelLines(saved())]) {
+      for (const n of ["ACT INV", "INVOICE", "Packing List"]) {
+        const s = get(wb, n);
+        assert.deepEqual(s.cells.C10, label("Payment Term:", 10), n);
+        assert.deepEqual(s.cells.D10, value("D/A 90 DAYS"), n);
+        assert.equal(s.cells.A9.s?.size, 8, n);
+      }
+    }
+  });
+
+  it("labels already one size: the same workbook back", async () => {
+    const { withEvenLabels } = await import("./invoice-sheets");
+    const wb = withEvenLabels(saved());
+    assert.equal(withEvenLabels(wb), wb);
+  });
+});
+
+describe("ACT INV's RMB total has no $ (2026-12-08)", () => {
+  // As on all 155 RMB loadings: Excel's Accounting "$" format on "Total CNF Value in RMB:".
+  const ACC = '_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)';
+  const act = (label: string): Workbook => ({
+    sheets: [sheet("ACT INV", { B16: { v: "M.S. B/W PIPE FITTING" }, E16: { v: 309884.81 }, B40: { v: label }, E40: { f: "=SUM(E16:E39)", s: { b: true, fmt: ACC, bb: "double" } } }, { rows: 50 })],
+  });
+
+  it("RMB: the number without the $ (the Accounting look and the double underline stay); the saved loading as it opens", async () => {
+    const { withoutDollarOnRmb, withoutPanelLines } = await import("./invoice-sheets");
+    const { display } = await import("./workbook");
+    for (const wb of [withoutDollarOnRmb(act("Total CNF Value in RMB:")), withoutPanelLines(act("Total CNF Value in RMB:"))]) {
+      const e40 = get(wb, "ACT INV").cells.E40;
+      assert.deepEqual(e40.s, { b: true, fmt: '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)', bb: "double" });
+      assert.equal(display(evaluate(wb)("ACT INV", "E40"), e40.s?.fmt), "309,884.81");
+    }
+  });
+
+  it("a USD party's total keeps its $", async () => {
+    const { withoutDollarOnRmb } = await import("./invoice-sheets");
+    const wb = act("Total CNF Value in USD:");
+    assert.equal(withoutDollarOnRmb(wb), wb);
+    const { display } = await import("./workbook");
+    assert.equal(display(309884.81, ACC), "$309,884.81");
+  });
+
+  it("a new RMB loading from the template: no $ on its total either", async () => {
+    const wb = buildInvoiceSheets({ ...newLoading({ loadingNo: 300, date: "2026-12-08", rate: 7.1 }), usd_rate: 7.1 });
+    const s = get(wb, "ACT INV");
+    const total = Object.keys(s.cells).find((a) => /^B\d+$/.test(a) && /Total CNF Value in RMB/i.test(String(s.cells[a].v)))!;
+    assert.doesNotMatch(s.cells[`E${total.slice(1)}`].s?.fmt ?? "", /\$/);
   });
 });
 
@@ -479,10 +594,29 @@ describe("Sheet2: Sheet1 in INR", () => {
     assert.equal(evaluate(after, [sheet1Virtual(more)])("Sheet2", "A8"), "219X5.75MM", "a line added on Sheet1 comes on Sheet2, at the same rate");
     assert.equal(inrRateOf(after), 11.85);
   });
+
+  it("its tab is named after the customer (else the party), follows a new customer, and goes when unticked", async () => {
+    const { inrSheetName, inrSheetOf, syncInrSheet, withoutInrSheet } = await import("./sheet2");
+    assert.equal(inrSheetName({ customer_name: "Customer name:BRIGHT LINE PIPES TR.L.L.C S.P", party: "B18" }), "BRIGHT LINE PIPES TR.L.L.C S.P");
+    assert.equal(inrSheetName({ customer_name: "D P GLOBAL TRADE\nGST 27AB", party: "B18" }), "D P GLOBAL TRADE");
+    assert.equal(inrSheetName({ customer_name: "", party: "BALAJI (KOL)" }), "BALAJI (KOL)");
+    assert.equal(inrSheetName({ customer_name: "A/B [C]: D*E?F\\G", party: "" }), "A B C D E F G");
+    assert.equal(inrSheetName({ customer_name: "X".repeat(40), party: "" }).length, 31);
+    assert.equal(inrSheetName({ customer_name: " ", party: "" }), "Sheet2");
+    const doc = { ...newLoading({ loadingNo: 291, date: "2026-12-07", rate: 6.8 }), customer_name: "D P GLOBAL TRADE", party: "B18", containers: [blankContainer()], items: [{ description: "325X5.75MM", weight_kg: 24, price: 86, qty: 92, length: "COMMERCIAL", actual_weight: "", container: 0 }] };
+    const base: Workbook = { sheets: [sheet("ACT INV", {}), sheet("C.O", {})] };
+    const wb = syncInrSheet(base, doc, 11.85);
+    assert.deepEqual(wb.sheets.map((sh) => sh.name), ["ACT INV", "C.O", "D P GLOBAL TRADE"]);
+    const renamed = syncInrSheet(wb, { ...doc, customer_name: "ROYAL TUBE FITTINGS LLP" });
+    assert.deepEqual(renamed.sheets.map((sh) => sh.name), ["ACT INV", "C.O", "ROYAL TUBE FITTINGS LLP"]);
+    assert.equal(syncInrSheet(base, { ...doc, customer_name: "C.O" }, 11.85).sheets[2].name, "C.O INR", "a name another tab has gets INR after it");
+    assert.equal(inrSheetOf(withoutInrSheet(wb)), null);
+    assert.deepEqual(withoutInrSheet(wb).sheets.map((sh) => sh.name), ["ACT INV", "C.O"]);
+  });
 });
 
 describe("one USD → RMB rate, typed once, everywhere it is used", () => {
-  it("6.66: every freight shape, ACT INV's USD amount and the INVOICE's unit prices take it", async () => {
+  it("6.66: every freight shape and ACT INV's USD amount take it (the INVOICE has no lines to price)", async () => {
     const { syncSheetLines } = await import("./invoice-sheets");
     const { sheet1Virtual } = await import("./sheet1");
     const wb: Workbook = {
@@ -511,6 +645,6 @@ describe("one USD → RMB rate, typed once, everywhere it is used", () => {
     assert.deepEqual([act.E19.f, act.E20.f, act.E21.f], ["=3900*2*6.66", "=4600*6.66*2", "=2600*6.66"]);
     assert.equal(act.B47.f, `=TEXT(ROUND(E40/6.66,0),"0")&" ONLY."`);
     assert.equal(rateOf(after), 6.66);
-    assert.equal(evaluate(after, [sheet1Virtual(doc)])("INVOICE", "D15"), 12.9129, "86 ÷ 6.66");
+    assert.equal(evaluate(after, [sheet1Virtual(doc)])("INVOICE", "D15"), null, "no INVOICE lines (2026-12-08)");
   });
 });

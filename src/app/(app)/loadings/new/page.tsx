@@ -27,7 +27,6 @@ export default async function NewLoadingPage() {
       id={null}
       initial={doc}
       parties={parties.map(({ party, title, customer_name, consignee }) => ({ party, title, customer_name, consignee }))}
-      stats={{ totalLoadings: summary.totalLoadings, totalContainers: summary.totalContainers }}
     />
   );
 }

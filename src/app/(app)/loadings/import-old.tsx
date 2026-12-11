@@ -271,7 +271,7 @@ export function ImportOldLoadings() {
 
   return (
     <>
-      <Button variant="outline" onClick={() => setOpen(true)} data-shortcut="u" aria-keyshortcuts="U" title="Upload previous loading files or the whole Client Loading Details folder (U)">
+      <Button variant="outline" onClick={() => setOpen(true)} data-shortcut="u" aria-keyshortcuts="U" title="Upload previous loading files or the whole Client Loading Details folder">
         <Archive /> Upload previous loadings
       </Button>
 

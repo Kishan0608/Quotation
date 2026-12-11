@@ -3,8 +3,16 @@ import { PIPE_CHART } from "@/lib/pipe/chart-data";
 import { SCHEDULES } from "@/lib/pipe/schedules";
 import { normalizeName, pipeSize } from "./match";
 
-/** The only model the AI reader uses. */
-export const AI_MODEL = "gemini-3.5-flash-lite";
+/**
+ * The AI models, in the user's order (2026-12-08: "Gemini 3.8 Flash, Gemini 3.6 Flash, Gemini 3.5
+ * Flash Lite, Gemini 3.1 Flash Lite"): each one is asked when the one before it is busy (503), over
+ * its quota (429), hangs or the connection drops. gemini-3.5-flash is not in the user's list.
+ */
+export const AI_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+/** The model asked first. */
+export const AI_MODEL = AI_MODELS[0];
+/** A Flash model (not Lite): busy ones hang for a long time instead of answering 503, so a try of one is cut off. */
+export const isFlash = (model: string) => !/lite/i.test(model);
 
 /** The inventory as the AI sees it: `items[n - 1]` is inventory line `n` of `text`. */
 export type Catalog = { text: string; items: PickerItem[]; nps: (string | null)[] };
@@ -66,7 +74,7 @@ HOW CUSTOMERS WRITE THE SAME THINGS
 - Ends: BW = butt weld; SW socket weld; THD threaded.
 
 WHAT TO RETURN
-One entry in "lines" for every item asked for, in the document's order. Skip headings, letterheads, addresses, totals, prices, terms and signatures. An item written over several lines is one item; a line naming two items is two items. A heading over a block ("MS ELBOW", "REDUCER CONCENTRIC") says what the lines under it are.
+One entry in "lines" for every item asked for, in the document's order. Skip headings, letterheads, addresses, totals, prices, terms and signatures. An item written over several lines is one item; a line naming two items is two items. An item written in two or three cells side by side under one heading (ITEM over the size and the kind: 2" | FLANGE 30#), or under SIZE and DESCRIPTION headings, is one item: its source joins the cells in order ("2" FLANGE 30#"), never the size alone. A heading over a block ("MS ELBOW", "REDUCER CONCENTRIC") says what the lines under it are.
 - source: the item as written in the document, without the quantity (at most 200 characters). Keep every size, wall and thickness exactly as written ("1’’ B/2.5 MM", "4" SCH40", "114 X 3.5MM") - never move them to the note. If only a heading above it says what kind it is, add that in brackets: "2" B/3 MM (MS ELBOW)".
 - qty: how many pieces are asked for (QTY, NOS, PCS, pieces, sets; "QTY-2pcs" = 2). Never a price, amount, weight, size, length or row number. null when not given.
 - qty_sure: false when the quantity is unclear (hard to read, could be another column, or given in metres, kg or tons instead of pieces).

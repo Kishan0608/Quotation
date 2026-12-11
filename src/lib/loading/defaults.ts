@@ -12,7 +12,9 @@ export const blankContainer = (date = ""): LoadingContainer => ({ date, number: 
  */
 export function billedAtChinaPrice(history: Pick<LoadingDoc, "items">[]): boolean {
   for (const l of history) {
-    const known = l.items.filter((i) => i.china_price != null && i.price != null);
+    // A line that took the China file's price only because the client never had the item says
+    // nothing about how the party is billed.
+    const known = l.items.filter((i) => i.china_price != null && i.price != null && i.price_from !== "china_file");
     if (known.length < 3) continue;
     return known.filter((i) => i.price === i.china_price).length >= 0.8 * known.length;
   }
@@ -98,9 +100,11 @@ export function newLoading(opts: { loadingNo: number; series?: string; date: str
     party: opts.party ?? last?.party ?? "",
     loading_date: date,
     customer_name: last?.customer_name ?? "",
-    client_info: last?.client_info ?? "",
-    client_info_2: last?.client_info_2 ?? "",
-    shipping_line: last?.shipping_line ?? "",
+    // The client block / shipping line of Sheet1 come only from this loading's own file (the user:
+    // not taken from the last loading, 2026-12-05; shown as the uploaded file has them, 2026-12-07).
+    client_info: "",
+    client_info_2: "",
+    shipping_line: "",
     container_type: "",
     consignee: last?.consignee ?? "",
     invoice_no: invoiceNoFor(loadingNo, date),
@@ -129,9 +133,7 @@ export function withPartyDetails(doc: LoadingDoc, last: LoadingDoc, partyNextNo?
     party: last.party,
     title: doc.title && doc.title !== loadingCode(doc) ? doc.title : nextTitle(last.title, loadingCode(doc), partyNextNo),
     customer_name: doc.customer_name || last.customer_name,
-    client_info: doc.client_info || last.client_info,
-    client_info_2: doc.client_info_2 || last.client_info_2,
-    shipping_line: doc.shipping_line || last.shipping_line,
+    // Sheet1's client block is this loading's own (from its file), never the last loading's.
     consignee: last.consignee || doc.consignee,
     payment_term: last.payment_term || doc.payment_term,
     terms: last.terms || doc.terms,
@@ -169,14 +171,19 @@ export function titleMarkWords(title: string): string[] {
 }
 
 /**
- * The party of an uploaded China file: the newest loading with the same mark in its title, else
- * a matching saved party name, else one whose mark starts the same way, else the only party with this client name.
+ * The party of an uploaded China file: the newest loading with the same mark in its title (of
+ * those, the newest with the file's client, when there is one), else a matching saved party name,
+ * else one whose mark starts the same way, else the only party with this client name.
  */
 export function guessParty(rows: { party: string; title: string; customer_name: string }[], title: string, customerName: string): string | null {
   const code = titleCode(title);
+  const name = customerName.trim().toLowerCase();
   if (code) {
-    const same = rows.find((r) => r.party && titleCode(r.title) === code);
-    if (same) return same.party;
+    // Two parties can share a mark: "FPP295 KA 12TH SHIPMENT" is KA(CHENNAI) for SKF IRON (party
+    // KACHENNAI), while FPP247 "KA 10TH SHIPMENT" is S.K & SONS (party KA). The file's client decides.
+    const same = rows.filter((r) => r.party && titleCode(r.title) === code);
+    const sameClient = name ? same.find((r) => r.customer_name.trim().toLowerCase() === name) : undefined;
+    if (same.length) return (sameClient ?? same[0]).party;
     const byParty = rows.find((r) => {
       if (!r.party) return false;
       const pCode = r.party.toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -190,7 +197,6 @@ export function guessParty(rows: { party: string; title: string; customer_name: 
     });
     if (near) return near.party;
   }
-  const name = customerName.trim().toLowerCase();
   if (name) {
     const parties = new Set(rows.filter((r) => r.customer_name.trim().toLowerCase() === name).map((r) => r.party));
     if (parties.size === 1) return [...parties][0];

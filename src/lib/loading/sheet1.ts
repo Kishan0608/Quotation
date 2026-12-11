@@ -1,5 +1,6 @@
+import { englishNote, englishText } from "./english";
 import type { LoadingContainer, LoadingDoc, LoadingItem } from "./types";
-import { evaluate, type CellStyle, type VirtualSheet, type WbCell, type WbSheet } from "./workbook";
+import { addr, evaluate, type CellStyle, type VirtualSheet, type WbCell, type WbSheet } from "./workbook";
 
 /**
  * Sheet1, the item sheet, as in the user's loading files: the title in row 1 (green), then per
@@ -43,6 +44,7 @@ export function sheet1Layout(doc: Pick<LoadingDoc, "containers" | "items" | "loa
 const TNR = "Times New Roman";
 const GREEN = "#25FB2A";
 const GREY = "#969696";
+const BLUE = "#0000FF";
 const YUAN = '"￥"#,##0.00;"￥"\\-#,##0.00';
 const KG = "0.00_ ";
 const box: CellStyle = { bt: "thin", bb: "thin", bl: "thin", br: "thin" };
@@ -51,8 +53,10 @@ const ST = {
   date: { font: TNR, size: 14, b: true, h: "center", v: "middle", wrap: true, fill: GREEN, ...box },
   band: { font: TNR, size: 12, b: true, h: "center", v: "middle", ...box },
   head: { font: TNR, size: 10, b: true, h: "center", v: "middle", wrap: true, fill: GREY, ...box },
-  item: { font: TNR, size: 10, b: true, h: "center", v: "middle", ...box },
-  total: { font: TNR, size: 10, b: true, h: "center", v: "middle", ...box },
+  // The lines and their totals in blue, as on the user's files (80 of the 84 client .xlsx: #0000FF on
+  // ITEMS..LENGTH and the totals; the headings and ACTUAL THICKNESS black) (the user, 2026-12-08).
+  item: { font: TNR, size: 10, b: true, h: "center", v: "middle", color: BLUE, ...box },
+  total: { font: TNR, size: 10, b: true, h: "center", v: "middle", color: BLUE, ...box },
   wall: { font: TNR, size: 10, b: true, h: "center", v: "middle", ...box },
 } satisfies Record<string, CellStyle>;
 // ACTUAL THICKNESS after LENGTH (the user, 2026-12-05): the line's own, else the inventory's.
@@ -62,7 +66,19 @@ const FIELDS: ItemField[] = ["description", "weight_kg", "price", "qty", "total_
 
 export type Sheet1 = { sheet: WbSheet; binds: Map<string, Sheet1Bind>; layout: Sheet1Layout; names: Record<string, string> };
 
-export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "title">): Sheet1 {
+/** The file's details on the right of Sheet1 (client, shipping line, B/L, container type): shown as the uploaded file has them. */
+type SideDetails = Partial<Pick<LoadingDoc, "client_info" | "client_info_2" | "shipping_line" | "bl_no" | "container_type">>;
+const SIDE = {
+  client: { font: TNR, size: 12, v: "middle", color: "#000000" },
+  ship: { font: TNR, size: 12, b: true, h: "center", v: "middle" },
+  awLabel: { font: TNR, size: 12, b: true, h: "center", v: "middle" },
+  aw: { font: TNR, size: 11, b: true, h: "center", v: "middle" },
+  awRed: { font: TNR, size: 11, b: true, h: "center", v: "middle", color: "#FF0000" },
+  tons: { font: TNR, size: 12, h: "center", v: "middle" },
+} satisfies Record<string, CellStyle>;
+const linesOf = (s: string | undefined) => (s ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "title"> & SideDetails): Sheet1 {
   const layout = sheet1Layout(doc);
   const { blocks, grandRow } = layout;
   const cells: Record<string, WbCell> = {};
@@ -72,14 +88,25 @@ export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "load
     if (bind) binds.set(a, bind);
   };
   const v = (x: string | number | null | undefined) => (x == null || x === "" ? {} : { v: x });
-  const merges = ["A1:H1"];
+  // An uploaded file's own details (the user, 2026-12-07: "when I upload a file ... this all comes
+  // as it is"), laid out as the user's Sheet1 (FPP289): the title and bands over A:G, the client in
+  // H / I, the shipping line under it, ACTUAL WEIGHT on each total row. A loading without them keeps
+  // the plain sheet (the client block is not copied from the last loading: the user, 2026-12-05).
+  const client1 = linesOf(doc.client_info);
+  const client2 = linesOf(doc.client_info_2);
+  // A file uploaded since 2026-12-07 brings its own cells (every text at the side and under the
+  // table, where the file has it); older loadings have only the fields, laid out as FPP289.
+  const own = blocks.some((b) => b.container.side?.length);
+  const side = own || client1.length > 0 || client2.length > 0 || Boolean(doc.shipping_line?.trim());
+  const end = side ? "G" : "H";
+  const merges = [`A1:${end}1`];
   const heights: Record<string, number> = { "1": 38 };
 
   set("A1", { ...v(doc.title), s: ST.title }, { k: "title" });
-  for (const c of COLS.slice(1)) set(`${c}1`, { s: ST.title });
+  for (const c of COLS.slice(1, side ? 7 : 8)) set(`${c}1`, { s: ST.title });
   blocks.forEach((b, ci) => {
     const cont = b.container;
-    merges.push(`A${b.dateRow}:H${b.dateRow + 1}`, `A${b.dateRow + 2}:H${b.dateRow + 3}`);
+    merges.push(`A${b.dateRow}:${end}${b.dateRow + 1}`, `A${b.dateRow + 2}:${end}${b.dateRow + 3}`);
     set(`A${b.dateRow}`, { ...v([cont.date, cont.number, cont.label].filter(Boolean).join(" ")), s: ST.date }, { k: "date", ci });
     set(`A${b.dateRow + 2}`, { s: ST.band });
     HEADS.forEach((h, i) => set(`${COLS[i]}${b.headRow}`, { v: h, s: ST.head }));
@@ -88,13 +115,14 @@ export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "load
       const r = b.first + k;
       const it = e?.item;
       const bind = (f: ItemField): Sheet1Bind => (e ? { k: "item", key: e.key, ci, f } : { k: "blank", ci, f });
-      set(`A${r}`, { ...v(it?.description), s: ST.item }, bind("description"));
+      // Shown in English (the China side's Chinese remarks and 标准 are not for the client).
+      set(`A${r}`, { ...v(it ? englishText(it.description) : null), s: ST.item }, bind("description"));
       set(`B${r}`, { ...v(it?.weight_kg), s: { ...ST.item, fmt: KG } }, bind("weight_kg"));
       set(`C${r}`, { ...v(it?.price), s: { ...ST.item, fmt: YUAN } }, bind("price"));
       set(`D${r}`, { ...v(it?.qty), s: ST.item }, bind("qty"));
       set(`E${r}`, { ...(it ? (it.total_kg != null ? { v: it.total_kg } : { f: `=B${r}*D${r}` }) : {}), s: { ...ST.item, fmt: KG } }, bind("total_kg"));
       set(`F${r}`, { ...(it ? (it.amount != null ? { v: it.amount } : { f: `=C${r}*D${r}` }) : {}), s: { ...ST.item, fmt: YUAN } }, bind("amount"));
-      set(`G${r}`, { ...v(it?.length), s: { ...ST.item, font: "宋体" } }, bind("length"));
+      set(`G${r}`, { ...v(it ? englishNote(it.length) : null), s: { ...ST.item, font: "宋体" } }, bind("length"));
       set(`H${r}`, { ...v(it?.actual_weight), s: ST.wall }, bind("actual_weight"));
     });
     const t = b.totalRow;
@@ -112,10 +140,51 @@ export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "load
     set(`F${grandRow}`, { f: sum("F"), s: { ...s, fmt: YUAN } });
   }
 
-  // No client block in columns H / I any more (the user, 2026-12-05): column H is ACTUAL THICKNESS.
+  let lastRow = grandRow;
+  let lastCol = side ? 11 : 7;
+  if (own) {
+    for (const b of blocks) {
+      for (const x of b.container.side ?? []) {
+        const base = x.at === "total" ? b.totalRow : b.headRow;
+        const r = base + x.r;
+        if (r < 1 || r > 500) continue;
+        const a = addr(x.c, r);
+        const f = x.f?.replace(/\{\{(-?\d+):(\d+)\}\}/g, (_, dr: string, c: string) => addr(Number(c), base + Number(dr)));
+        set(a, { ...(f ? { f } : v(x.v)), ...(x.s ? { s: x.s } : {}) });
+        binds.delete(a);
+        if ((x.rs ?? 1) > 1 || (x.cs ?? 1) > 1) merges.push(`${a}:${addr(x.c + (x.cs ?? 1) - 1, r + (x.rs ?? 1) - 1)}`);
+        lastRow = Math.max(lastRow, r + (x.rs ?? 1) - 1);
+        lastCol = Math.max(lastCol, x.c + (x.cs ?? 1) - 1);
+      }
+    }
+  } else if (side) {
+    // Rows 1..6 next to the title and the first heading: the client's lines, two columns.
+    const head = blocks[0].headRow;
+    client1.slice(0, head).forEach((t, i) => set(`H${i + 1}`, { v: t, s: SIDE.client }));
+    client2.slice(0, head).forEach((t, i) => set(`I${i + 1}`, { v: t, s: SIDE.client }));
+    const ship = [doc.shipping_line?.trim() ?? "", doc.bl_no?.trim() ? `B/L NUMBER： ${doc.bl_no.trim()}` : "", doc.container_type?.trim() ? `CONTAINER TYPE： ${doc.container_type.trim()}` : ""];
+    ship.forEach((t, i) => t && set(`I${head + 1 + i}`, { v: t, s: SIDE.ship }));
+    // Each container's weight on the B/L, on its total row: ACTUAL WEIGHT | 28.3 | =I | TONS | ON B/L.
+    for (const b of blocks) {
+      const w = b.container.actual_weight;
+      if (w == null) continue;
+      const t = b.totalRow;
+      set(`H${t}`, { v: "ACTUAL WEIGHT", s: SIDE.awLabel });
+      set(`I${t}`, { v: w, s: SIDE.aw });
+      set(`J${t}`, { f: `=I${t}`, s: SIDE.awRed });
+      set(`K${t}`, { v: "TONS", s: SIDE.tons });
+      set(`L${t}`, { v: "ON B/L", s: SIDE.tons });
+    }
+  }
 
   for (let r = 2; r <= grandRow; r++) heights[String(r)] = 15.6;
-  const sheet: WbSheet = { name: "Sheet1", widths: [39.8, 11.8, 15.1, 9.4, 15.1, 14.8, 16.4, 24], heights, merges, cells, rows: grandRow + 4, cols: 8 };
+  // The user's widths (FPP289); with the file's details the wide H / I / J / K / L columns as there,
+  // or the uploaded file's own widths right of LENGTH.
+  const widths = side ? [39.8, 11.8, 15.1, 9.4, 15.1, 14.8, 16.4, 54, 61, 36.25, 14.4, 12.25] : [39.8, 11.8, 15.1, 9.4, 15.1, 14.8, 16.4, 24];
+  const fileWidths = own ? (doc.containers.find((c) => c.side_widths?.length)?.side_widths ?? []) : [];
+  fileWidths.forEach((w, i) => (widths[7 + i] = w));
+  while (widths.length <= lastCol) widths.push(9.1);
+  const sheet: WbSheet = { name: "Sheet1", widths, heights, merges, cells, rows: Math.max(grandRow + 4, lastRow + 2), cols: widths.length };
   return { sheet, binds, layout, names: { AMOUNT: `F${grandRow}`, QTY: `D${grandRow}`, KG: `E${grandRow}` } };
 }
 

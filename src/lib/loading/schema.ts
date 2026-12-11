@@ -20,21 +20,13 @@ export const loadingItemSchema = z.object({
   total_kg: num.optional(),
   china_price: num.optional(),
   code: text(40).optional(),
-  price_from: z.enum(["last", "quotation", "file", "typed", "none", "china"]).optional(),
+  price_from: z.enum(["last", "quotation", "file", "typed", "none", "china", "china_file"]).optional(),
   price_ref: text(60).optional(),
   /** Cell formatting from the sheet (bold, colours ...), by column id. */
   fmt: z
     .record(z.string().regex(/^(x:[a-z0-9]{1,24}|[a-z_]{2,20})$/i), cellFmtSchema)
     .refine((o) => Object.keys(o).length <= 40, "Too many formatted cells in one row")
     .optional(),
-});
-
-export const loadingContainerSchema = z.object({
-  date: z.preprocess((v) => (v == null ? "" : v), z.union([z.literal(""), isoDate])),
-  number: text(40),
-  seal: text(40),
-  label: text(80),
-  actual_weight: num,
 });
 
 export const loadingChargeSchema = z.object({
@@ -77,6 +69,31 @@ const cellSchema = z
     s: styleSchema.optional(),
   })
   .strict();
+
+/** A cell of the uploaded file's Sheet1 outside the item table, tied to its container's block. */
+const sideCellSchema = z
+  .object({
+    at: z.enum(["head", "total"]),
+    r: z.number().int().min(-60).max(500),
+    c: z.number().int().min(0).max(59),
+    v: z.union([z.string().max(2000), z.number().min(-BIG).max(BIG), z.null()]).optional(),
+    f: z.string().max(2000).regex(/^=/).optional(),
+    s: styleSchema.optional(),
+    rs: z.number().int().min(1).max(60).optional(),
+    cs: z.number().int().min(1).max(60).optional(),
+  })
+  .strict();
+
+export const loadingContainerSchema = z.object({
+  date: z.preprocess((v) => (v == null ? "" : v), z.union([z.literal(""), isoDate])),
+  number: text(40),
+  seal: text(40),
+  label: text(80),
+  actual_weight: num,
+  side: z.array(sideCellSchema).max(400).optional(),
+  side_widths: z.array(z.number().min(0).max(255)).max(60).optional(),
+});
+
 /** The invoice sheets typed on the screen (Performa, ACT INV, INVOICE, Packing List, C.O). */
 export const workbookSchema = z.object({
   sheets: z

@@ -174,12 +174,15 @@ export async function loadingSummary(supabase: Client, series = "FPP") {
     }
   }
   const partyNextNo: Record<string, number> = {};
+  /** Loadings per party (trimmed, lower case), this one included. */
+  const partyLoadings: Record<string, number> = Object.fromEntries(partyCount);
   for (const [k, c] of partyCount) partyNextNo[k] = Math.max(c, partyLast.get(k) ?? 0) + 1;
   return {
     totalLoadings: (data ?? []).length,
     totalContainers,
     nextNo: maxNo + 1,
     partyNextNo,
+    partyLoadings,
     error,
   };
 }

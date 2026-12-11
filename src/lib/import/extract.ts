@@ -69,7 +69,7 @@ export const excelRows = async (buf: Buffer) => (await excelSheets(buf)).flat();
 type PdfDoc = Awaited<ReturnType<typeof import("unpdf").getDocumentProxy>>;
 
 /** The words of each PDF page with their positions (top-left origin), as text lines. */
-async function pdfPages(pdf: PdfDoc): Promise<Box[][][]> {
+export async function pdfPages(pdf: PdfDoc): Promise<Box[][][]> {
   const pages: Box[][][] = [];
   for (let p = 1; p <= Math.min(pdf.numPages, MAX_PDF_PAGES); p++) {
     const page = await pdf.getPage(p);

@@ -87,7 +87,9 @@ export async function buildLoadingWorkbook(doc: LoadingDoc, sheets?: Sheets | nu
   const own = ["Performa", "ACT INV", "INVOICE", "Packing List", "C.O"];
   const added = model.sheets.filter((s) => !own.includes(s.name));
   for (const s of model.sheets.filter((x) => own.includes(x.name))) writeSheet(wb.addWorksheet(s.name), s, value, virtual);
-  const sheet1 = buildSheet1(doc).sheet;
+  // The B/L no. under the shipping line is ACT INV's D9, as on the screen.
+  const blCell = model.sheets.find((s) => s.name === "ACT INV")?.cells.D9?.v;
+  const sheet1 = buildSheet1({ ...doc, bl_no: (blCell != null && String(blCell).trim()) || doc.bl_no }).sheet;
   writeSheet(wb.addWorksheet("Sheet1"), sheet1, evaluate({ sheets: [sheet1] }), [], false);
   for (const s of added) writeSheet(wb.addWorksheet(s.name), s, value, virtual, false);
   const actIndex = model.sheets.findIndex((s) => s.name === "ACT INV");

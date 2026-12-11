@@ -20,12 +20,15 @@ const FIELDS = {
     },
   },
   inventory: {
-    what: "a supplier's loading plan / packing list of butt-weld pipe fittings priced in RMB (Chinese yuan)",
+    what: "a supplier's loading plan / packing list or a price list of butt-weld pipe fittings and flanges priced in RMB (Chinese yuan)",
     fields: {
-      description: 'the item (size and kind, e.g. 114X3.5MM, 2"XSCH40 TEE)',
+      description:
+        'the item (size and kind, e.g. 114X3.5MM, 2"XSCH40 TEE). When one heading (ITEM / SIZE) is merged over two columns, the size in one and the kind in the next (2" | Flange 150#), the FIRST of them: the next one is read with it',
       weight_kg: "weight of one piece in kg (WT, WT IN KGS)",
-      unit_price: "price of one piece (RMB/PCS, price, rate) - not a total or amount",
-      stock_qty: "quantity in pieces (QTY, PCS) - not a weight or amount",
+      unit_price:
+        "price of one piece (RMB/PCS, price, rate) - not a total or amount. A price list with a MIN PRICE (lowest / best / final price) column next to one column per supplier: the MIN PRICE column",
+      stock_qty:
+        "quantity in pieces (QTY, PCS) - not a weight or amount. A column headed with a supplier's or factory's name (HUAQIANG, ZHONGYI) holds that supplier's prices, never a quantity; a price list has no quantity: null",
       actual_weight: 'the measured wall thickness, written like "5.5-5.6MM" (often a column with no heading after TOTAL)',
       note: 'the length or note (NOTE, LENGTH, e.g. "300MM", "Standard", "CONCENTRIC", 标准)',
     },

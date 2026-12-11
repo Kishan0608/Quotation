@@ -39,14 +39,46 @@ function RibbonText({ label, value, onCommit, width, placeholder, wrap }: { labe
 /** A consignee of earlier loadings; `party` = the newest party shipping to it, `parties` = all of them. */
 /**
  * A rate box in the ribbon, on one line (the two rates sit one under the other): its name, the rate
- * (typed, kept on Enter / when left) and a button for today's live rate.
+ * (typed, kept on Enter / when left) and a button for today's live rate. `check`: a box before the
+ * name (RMB -> INR: Sheet2 is there while it is ticked).
  */
-function RibbonRate({ label, hint, value, onCommit, onLive, busy, placeholder }: { label: string; hint: string; value: number | null; onCommit: (rate: number) => void; onLive: () => void; busy?: boolean; placeholder: string }) {
+function RibbonRate({
+  label,
+  hint,
+  value,
+  onCommit,
+  onLive,
+  busy,
+  placeholder,
+  check,
+}: {
+  label: string;
+  hint: string;
+  value: number | null;
+  onCommit: (rate: number) => void;
+  onLive: () => void;
+  busy?: boolean;
+  placeholder: string;
+  check?: { on: boolean; onChange: (on: boolean) => void; title: string; disabled?: boolean };
+}) {
   return (
     <div className="flex items-center gap-1.5 text-[10.5px] leading-none font-medium text-[#616161]">
-      <span title={hint} className="w-[62px] shrink-0 whitespace-nowrap">
-        {label}
-      </span>
+      {check ? (
+        <label title={check.title} className="flex w-[76px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap">
+          <input
+            type="checkbox"
+            checked={check.on}
+            disabled={check.disabled}
+            onChange={(e) => check.onChange(e.target.checked)}
+            className="size-3 shrink-0 cursor-pointer accent-[#217346] disabled:cursor-wait"
+          />
+          {label}
+        </label>
+      ) : (
+        <span title={hint} className="w-[76px] shrink-0 whitespace-nowrap">
+          {label}
+        </span>
+      )}
       <span className="flex items-center gap-1">
         <RibbonText key={`${label}:${value ?? ""}`} label="" value={value == null ? "" : String(value)} onCommit={(v) => onCommit(Number(v.replace(/,/g, "")))} width="w-16" placeholder={placeholder} />
         <button
@@ -287,11 +319,16 @@ type Props = {
   onUsdRate: (rate: number) => void;
   onLiveUsd: () => void;
   liveUsdBusy?: boolean;
-  /** Sheet2's RMB -> INR rate (null: no Sheet2 yet), typed or today's live rate. */
+  /** Sheet2's RMB -> INR rate (or the one typed before it is ticked), typed or today's live rate. */
   inrRate: number | null;
   onInrRate: (rate: number) => void;
   onLiveInr: () => void;
   liveInrBusy?: boolean;
+  /** Sheet2's tab name while it is there, else null; a rate (typed or live) or the box adds it, the box removes it. */
+  inrSheet: string | null;
+  onInrSheet: (on: boolean) => void;
+  /** The name a new Sheet2 gets (the customer). */
+  inrSheetFor: string;
   /** More boxes after these (the quotation search). */
   children?: ReactNode;
 };
@@ -300,7 +337,25 @@ type Props = {
  * The loading's Consignee and Invoice no. at the right end of the sheet ribbon. They are ACT INV's
  * A8 and D8; INVOICE, the Packing List and the C.O take them from there, so they change everywhere.
  */
-export function LoadingRibbonFields({ consignee, invoiceNo, consignees, onConsignee, onInvoiceNo, usdRate, onUsdRate, onLiveUsd, liveUsdBusy, inrRate, onInrRate, onLiveInr, liveInrBusy, children }: Props) {
+export function LoadingRibbonFields({
+  consignee,
+  invoiceNo,
+  consignees,
+  onConsignee,
+  onInvoiceNo,
+  usdRate,
+  onUsdRate,
+  onLiveUsd,
+  liveUsdBusy,
+  inrRate,
+  onInrRate,
+  onLiveInr,
+  liveInrBusy,
+  inrSheet,
+  onInrSheet,
+  inrSheetFor,
+  children,
+}: Props) {
   return (
     <>
       <ConsigneeCombo key={`c:${consignee}`} value={consignee} consignees={consignees} onCommit={onConsignee} />
@@ -308,7 +363,21 @@ export function LoadingRibbonFields({ consignee, invoiceNo, consignees, onConsig
       <RibbonText key={`i:${invoiceNo}`} label="Invoice no." value={invoiceNo} onCommit={onInvoiceNo} width="w-full" wrap="min-w-[6rem] max-w-[9rem] flex-[1_1_9rem]" placeholder="CSL 2026-27/300" />
       <div className="flex shrink-0 flex-col justify-center gap-1">
         <RibbonRate label="USD → RMB" hint="The USD rate of this loading: ACT INV's freight and USD amount, and the INVOICE's unit prices" value={usdRate} onCommit={onUsdRate} onLive={onLiveUsd} busy={liveUsdBusy} placeholder="6.66" />
-        <RibbonRate label="RMB → INR" hint="Sheet2 shows Sheet1's prices in INR at this rate" value={inrRate} onCommit={onInrRate} onLive={onLiveInr} busy={liveInrBusy} placeholder="11.85" />
+        <RibbonRate
+          label="RMB → INR"
+          hint="Sheet2 shows Sheet1's prices in INR at this rate"
+          value={inrRate}
+          onCommit={onInrRate}
+          onLive={onLiveInr}
+          busy={liveInrBusy}
+          placeholder="11.85"
+          check={{
+            on: inrSheet != null,
+            onChange: onInrSheet,
+            disabled: liveInrBusy,
+            title: inrSheet != null ? `Untick to remove "${inrSheet}" (Sheet1 in INR)` : `Type the rate, take the live rate or tick: Sheet1 in INR comes as a sheet named "${inrSheetFor}"`,
+          }}
+        />
       </div>
       {children ? <div className="flex max-w-[8rem] min-w-[4.5rem] flex-[1_1_7rem] flex-col gap-1 text-[10.5px] leading-none font-medium text-[#616161]">Quotation{children}</div> : null}
     </>

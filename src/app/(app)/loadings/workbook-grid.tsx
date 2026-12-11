@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDownToLine, ArrowLeftToLine, ArrowRightToLine, ArrowUpToLine, Plus, Redo2, TableColumnsSplit, Trash2, Undo2 } from "lucide-react";
+import { ArrowDownToLine, ArrowLeftToLine, ArrowRightToLine, ArrowUpToLine, GripVertical, Plus, Redo2, TableColumnsSplit, Trash2, Undo2 } from "lucide-react";
 import { useEffect, useRef, useState, type ClipboardEvent, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ItemSuggestList, useItemSuggestions } from "@/components/quotation/item-suggest";
@@ -8,6 +8,7 @@ import { RibbonGroup, SheetRibbon } from "@/components/quotation/sheet-ribbon";
 import { cn } from "@/lib/cn";
 import type { PickerItem } from "@/lib/inventory/types";
 import { borderArea, copyArea, formatArea, mergeArea, pasteClip, shiftSheet, type Area, type Clip, type Shift } from "@/lib/loading/sheet-ops";
+import { selectionStats, statText } from "@/lib/loading/status-bar";
 import { addr, colIndex, colName, display, isErr, mergeAt, parseRange, typedCell, type Border, type CellStyle, type Value, type WbCell, type WbSheet, type Workbook } from "@/lib/loading/workbook";
 import { DEFAULT_SIZE, FONT_SIZES, type BorderPreset, type MergeMode } from "@/lib/quotation/cell-format";
 import type { CellFmt } from "@/lib/quotation/types";
@@ -208,7 +209,8 @@ type Props = {
   onRedo: () => void;
   canUndo?: boolean;
   canRedo?: boolean;
-  tabs: ReactNode;
+  /** The sheet tabs bar; as a function it gets the status (Average / Count / Sum of the selection) for its right side. */
+  tabs: ReactNode | ((status: ReactNode) => ReactNode);
   /** Right-click menu items for a cell. */
   menu?: (p: { c: number; r: number }) => MenuItem[];
   /** Cells to show red (e.g. a line without a price), not saved. */
@@ -225,15 +227,24 @@ type Props = {
   onPickItem?: (a: string, item: PickerItem) => void;
   /** Column to select after picking an item (e.g. QTY on Sheet1). */
   suggestNextCol?: number;
-  /** Screen-only blurred reference columns (e.g. Prev. Quote / Prev. Loading), never exported to Excel. */
-  refCols?: {
-    col: number;
-    label: string;
-    width: number;
-    headAt?: (r: number) => boolean;
-    cell: (r: number) => { text: string; title?: string } | null;
-  }[];
+  /**
+   * Screen-only blurred reference columns (e.g. Prev. Quote / Prev. Loading), never exported to
+   * Excel: each stands before sheet column `col` (after the sheet when `col` is past it).
+   */
+  refCols?: RefCol[];
+  /** The user dragged a reference column before sheet column `before` (null: back to its place). */
+  onMoveRefCol?: (label: string, before: number | null) => void;
 };
+
+type RefCol = {
+  col: number;
+  label: string;
+  width: number;
+  headAt?: (r: number) => boolean;
+  cell: (r: number) => { text: string; title?: string } | null;
+};
+/** A column on the screen: a sheet column, or a reference column standing before sheet column c. */
+type ShownCol = { c: number; rc?: RefCol };
 
 export type MenuItem = { label: string; run: () => void; danger?: boolean };
 
@@ -241,7 +252,10 @@ type Pos = { c: number; r: number };
 type Editing = { value: string; via: "cell" | "bar" };
 
 /** One sheet, typed into like Excel: values, formulas (=E16*0.02), the formula bar and the Home ribbon. */
-export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells, onChange, locked, onUndo, onRedo, canUndo = true, canRedo = true, tabs, menu, mark, info, fill = false, ribbonExtra, suggestAt, onPickItem, suggestNextCol, refCols }: Props) {
+export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells, onChange, locked, onUndo, onRedo, canUndo = true, canRedo = true, tabs, menu, mark, info, fill = false, ribbonExtra, suggestAt, onPickItem, suggestNextCol, refCols, onMoveRefCol }: Props) {
+  // A reference column being dragged, and where it would go (before this sheet column).
+  const [dragRef, setDragRef] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<number | null>(null);
   const [ctx, setCtx] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   useEffect(() => {
     if (!ctx) return;
@@ -267,6 +281,39 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
   const drag = useRef(false);
   const afterDrag = useRef<() => void>(() => undefined);
   const gridRef = useRef<HTMLDivElement>(null);
+  // A reference column dragged near (or past) the grid's left / right edge scrolls the sheet sideways,
+  // faster the further out, so it goes next to any column in one drag, as Excel scrolls while
+  // dragging (the user, 2026-12-08). The row numbers stay over the cells: the left edge is after them.
+  const edgeScroll = useRef<{ x: number; y: number; raf: number | null }>({ x: 0, y: 0, raf: null });
+  useEffect(() => {
+    if (!dragRef) return;
+    const s = edgeScroll.current;
+    const EDGE = 56;
+    const step = () => {
+      s.raf = null;
+      const el = gridRef.current;
+      if (!el) return;
+      const box = el.getBoundingClientRect();
+      if (s.y < box.top - 80 || s.y > box.bottom) return;
+      const left = box.left + ROW_HEAD;
+      const dx = s.x > box.right - EDGE ? s.x - (box.right - EDGE) : s.x < left + EDGE ? s.x - (left + EDGE) : 0;
+      const room = dx > 0 ? el.scrollWidth - el.clientWidth - el.scrollLeft : el.scrollLeft;
+      if (!dx || room <= 0) return;
+      el.scrollLeft += Math.sign(dx) * Math.min(32, 4 + Math.abs(dx) / 2);
+      s.raf = requestAnimationFrame(step);
+    };
+    const over = (e: DragEvent) => {
+      s.x = e.clientX;
+      s.y = e.clientY;
+      if (s.raf == null) s.raf = requestAnimationFrame(step);
+    };
+    window.addEventListener("dragover", over);
+    return () => {
+      window.removeEventListener("dragover", over);
+      if (s.raf != null) cancelAnimationFrame(s.raf);
+      s.raf = null;
+    };
+  }, [dragRef]);
   // Like Excel, the columns and rows run on to the edges of the window, not just as far as the sheet is used.
   const [area, setArea] = useState({ w: 0, h: 0 });
   useEffect(() => {
@@ -278,10 +325,28 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
   }, []);
   let fillCols = 0;
   for (let w = ROW_HEAD; w < area.w && fillCols < 60; fillCols++) w += px(sheet.widths[fillCols]);
-  const refMap = new Map((refCols ?? []).map((rc) => [rc.col, rc]));
   const rows = Math.max(sheet.rows, Math.ceil(area.h / 20) + 2, ...Object.keys(sheet.cells).map((a) => Number(a.replace(/^[A-Z]+/, "")) + 3));
-  const cols = Math.max(sheet.cols, fillCols, ...(refCols?.map((rc) => rc.col + 1) ?? [0]));
-  const widths = Array.from({ length: cols }, (_, c) => refMap.get(c)?.width ?? px(sheet.widths[c]));
+  const cols = Math.max(sheet.cols, fillCols);
+  const widths = Array.from({ length: cols }, (_, c) => px(sheet.widths[c]));
+  // The columns as shown: the reference columns stand between the sheet's, where the user put them
+  // (the user, 2026-12-07: moved next to the price to check the previous and current rate).
+  const refsBefore = new Map<number, RefCol[]>();
+  for (const rc of refCols ?? []) {
+    const at = Math.min(Math.max(0, rc.col), cols);
+    refsBefore.set(at, [...(refsBefore.get(at) ?? []), rc]);
+  }
+  const shownCols: ShownCol[] = [];
+  for (let c = 0; c <= cols; c++) {
+    for (const rc of refsBefore.get(c) ?? []) shownCols.push({ c, rc });
+    if (c < cols) shownCols.push({ c });
+  }
+  const shownWidth = (d: ShownCol) => (d.rc ? d.rc.width : widths[d.c]);
+  /** Reference columns between sheet columns c1 and c2 (a merged cell over them spans them too). */
+  const refsInside = (c1: number, c2: number) => {
+    let n = 0;
+    for (let c = c1 + 1; c <= c2; c++) n += refsBefore.get(c)?.length ?? 0;
+    return n;
+  };
   const formats = Boolean(onChange);
 
   // A row with no height set fits its biggest font, as Excel sizes it (11pt -> 15pt, 14pt -> 19pt).
@@ -304,6 +369,32 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
     spans.set(addr(rg.c1, rg.r1), { cs: rg.c2 - rg.c1 + 1, rs: rg.r2 - rg.r1 + 1 });
     for (let r = rg.r1; r <= rg.r2; r++) for (let c = rg.c1; c <= rg.c2; c++) if (r !== rg.r1 || c !== rg.c1) covered.add(addr(c, r));
   }
+
+  /** A reference column's cell in row r (it stands before sheet column `before`); not a sheet cell, never typed in. */
+  const refCell = (rc: RefCol, before: number, r: number) => {
+    // Inside a merged cell (the title, the date lines) the merged cell runs over it.
+    if (mergeAreas.some((m) => r >= m.r1 && r <= m.r2 && m.c1 < before && before <= m.c2)) return null;
+    const head = Boolean(rc.headAt?.(r));
+    const item = head ? null : rc.cell(r);
+    return (
+      <td
+        key={`ref-${rc.label}`}
+        title={item?.title}
+        className="relative p-0 align-bottom"
+        style={{ padding: 0, background: head ? "#969696" : "#f8fafc", boxShadow: head ? "inset 0 0 0 1px #000" : "inset -1px 0 0 #e3e3e3, inset 0 -1px 0 #e3e3e3" }}
+      >
+        {head ? (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-1 text-[11px] font-bold text-black" style={{ fontFamily: '"Times New Roman", serif' }}>
+            {rc.label.toUpperCase()}
+          </div>
+        ) : item ? (
+          <div className="flex h-full w-full items-center justify-center overflow-hidden px-1.5 text-[11.5px] whitespace-nowrap text-[#64748b] italic blur-[0.35px] transition-[filter,color] hover:text-[#334155] hover:blur-none">
+            {item.text}
+          </div>
+        ) : null}
+      </td>
+    );
+  };
 
   // Effective border of any cell (c, r), including merged cells' outer edges, so shared borders stay 1px without gaps.
   const edgeAt = (c: number, r: number, side: "t" | "b" | "l" | "r"): Border | undefined => {
@@ -340,6 +431,26 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
     }
   }
   const single = range.c1 === range.c2 && range.r1 === range.r2 ? true : mergeAreas.some((m) => m.c1 === range.c1 && m.c2 === range.c2 && m.r1 === range.r1 && m.r2 === range.r2);
+
+  // Excel's status bar, its Count and Sum of the selected cells (the user, 2026-12-08: no Average).
+  // A merged area counts once.
+  const stats = single
+    ? null
+    : selectionStats(
+        (function* () {
+          for (let r = range.r1; r <= range.r2; r++) for (let c = range.c1; c <= range.c2; c++) yield { v: value(addr(c, r)), fmt: sheet.cells[addr(c, r)]?.s?.fmt };
+        })(),
+      );
+  const status = stats ? (
+    <span className="flex items-center gap-4 whitespace-nowrap tabular-nums" aria-live="polite">
+      <span>Count: {stats.count}</span>
+      {stats.numbers ? (
+        <span>
+          Sum: <b className="text-[#185c37]">{statText(stats.sum, stats.fmt)}</b>
+        </span>
+      ) : null}
+    </span>
+  ) : null;
 
   const focusGrid = () => requestAnimationFrame(() => gridRef.current?.focus({ preventScroll: true }));
   const select = (p: Pos, extend = false) => {
@@ -647,7 +758,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
       move(0, e.shiftKey ? -1 : 1);
     } else if (key === "F2") {
       e.preventDefault();
-      if (!refMap.has(sel.c)) setEditing({ value: raw(selA), via: "cell" });
+      setEditing({ value: raw(selA), via: "cell" });
     } else if (key === "Delete" || key === "Backspace") {
       e.preventDefault();
       clearRange();
@@ -656,7 +767,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
       select(ctrl ? { c: 0, r: 1 } : { c: 0, r: sel.r });
     } else if (key.length === 1 && !ctrl && !e.altKey) {
       e.preventDefault();
-      if (!refMap.has(sel.c)) setEditing({ value: key, via: "cell" });
+      setEditing({ value: key, via: "cell" });
     }
   };
 
@@ -666,7 +777,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
     pasteText(e.clipboardData.getData("text/plain"));
   };
 
-  // Do not steal focus into cells on mount, so page shortcuts (C, A, E, S) work immediately.
+  // Do not steal focus into cells on mount, so page shortcuts (L, Q, C, E, S) work immediately.
 
   const selected = sheet.cells[selA];
   const barValue = editing ? editing.value : raw(selA);
@@ -785,12 +896,14 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
         {selected?.f ? <span className="mr-2 shrink-0 rounded bg-[#e8f3ec] px-1.5 py-0.5 text-[11px] text-[#185c37]">formula</span> : null}
       </div>
 
-      <div ref={gridRef} tabIndex={0} data-excel-grid data-excel-cells onKeyDown={onKey} onPaste={onPaste} className={cn("scroll-thin relative overflow-auto outline-none", fill ? "min-h-0 flex-1" : "max-h-[70vh]", painter && "cursor-copy [&_td]:cursor-copy")}>
-        <table className="border-separate border-spacing-0" style={{ tableLayout: "fixed", width: ROW_HEAD + widths.reduce((s, w) => s + w, 0) }}>
+      {/* The row numbers and column letters stay over the cells when scrolled, as in Excel: above the
+          selection box (z-30) and the cell being typed in (z-40); `isolate` keeps it all inside the grid. */}
+      <div ref={gridRef} tabIndex={0} data-excel-grid data-excel-cells onKeyDown={onKey} onPaste={onPaste} className={cn("scroll-thin relative isolate overflow-auto outline-none", fill ? "min-h-0 flex-1" : "max-h-[70vh]", painter && "cursor-copy [&_td]:cursor-copy")}>
+        <table className="border-separate border-spacing-0" style={{ tableLayout: "fixed", width: ROW_HEAD + shownCols.reduce((s, d) => s + shownWidth(d), 0) }}>
           <colgroup>
             <col style={{ width: ROW_HEAD }} />
-            {widths.map((w, c) => (
-              <col key={c} style={{ width: w }} />
+            {shownCols.map((d) => (
+              <col key={d.rc ? `ref-${d.rc.label}` : d.c} style={{ width: shownWidth(d) }} />
             ))}
           </colgroup>
           <thead>
@@ -804,10 +917,51 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                   focusGrid();
                 }}
                 title="Select all"
-                className="sticky top-0 left-0 z-30 cursor-pointer border-r border-b border-[#c8c8c8] bg-[#f3f3f3]"
+                className="sticky top-0 left-0 z-[70] cursor-pointer border-r border-b border-[#c8c8c8] bg-[#f3f3f3]"
               />
-              {widths.map((_, c) => {
-                const rc = refMap.get(c);
+              {shownCols.map(({ c, rc }) => {
+                if (rc) {
+                  // A reference column: dragged by its heading next to any column, only on the screen.
+                  return (
+                    <th
+                      key={`ref-${rc.label}`}
+                      draggable={Boolean(onMoveRefCol)}
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData("text/plain", rc.label);
+                        e.dataTransfer.effectAllowed = "move";
+                        setDragRef(rc.label);
+                      }}
+                      onDragEnd={() => {
+                        setDragRef(null);
+                        setDropAt(null);
+                      }}
+                      onDragOver={(e) => {
+                        if (!dragRef) return;
+                        e.preventDefault();
+                        setDropAt(c);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragRef && dragRef !== rc.label) onMoveRefCol?.(dragRef, c);
+                        setDragRef(null);
+                        setDropAt(null);
+                      }}
+                      onDoubleClick={() => onMoveRefCol?.(rc.label, null)}
+                      title={onMoveRefCol ? `${rc.label}: drag it next to any column to compare (only on the screen, not in the Excel). Double-click: back to its place.` : rc.label}
+                      className={cn(
+                        "sticky top-0 z-[60] border-r border-b border-[#c8c8c8] bg-[#f1f5f9] py-1 text-center text-[11px] font-medium text-[#475569] italic",
+                        onMoveRefCol && "cursor-grab active:cursor-grabbing",
+                        dragRef === rc.label && "opacity-50",
+                      )}
+                    >
+                      <span className="inline-flex items-center gap-0.5">
+                        {onMoveRefCol ? <GripVertical className="size-3 shrink-0 text-[#94a3b8]" aria-hidden /> : null}
+                        {rc.label}
+                      </span>
+                    </th>
+                  );
+                }
+                const edge = dragRef && dropAt === c ? "inset 3px 0 0 #2563eb" : dragRef && dropAt === c + 1 ? "inset -3px 0 0 #2563eb" : undefined;
                 return (
                   <th
                     key={c}
@@ -818,13 +972,26 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                       setSel({ c, r: 1 });
                       focusGrid();
                     }}
+                    onDragOver={(e) => {
+                      if (!dragRef) return;
+                      e.preventDefault();
+                      const box = e.currentTarget.getBoundingClientRect();
+                      setDropAt(e.clientX < box.left + box.width / 2 ? c : c + 1);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const box = e.currentTarget.getBoundingClientRect();
+                      if (dragRef) onMoveRefCol?.(dragRef, e.clientX < box.left + box.width / 2 ? c : c + 1);
+                      setDragRef(null);
+                      setDropAt(null);
+                    }}
+                    style={edge ? { boxShadow: edge } : undefined}
                     className={cn(
-                      "sticky top-0 z-20 cursor-pointer border-r border-b border-[#c8c8c8] py-1 text-center text-[12px] font-normal",
-                      rc ? "bg-[#f1f5f9] text-[11px] font-medium text-[#475569] italic" : "bg-[#f3f3f3] text-[#444]",
+                      "sticky top-0 z-[60] cursor-pointer border-r border-b border-[#c8c8c8] bg-[#f3f3f3] py-1 text-center text-[12px] font-normal text-[#444]",
                       c >= range.c1 && c <= range.c2 && "bg-[#d3e7da] text-[#185c37]",
                     )}
                   >
-                    {rc ? `${colName(c)} · ${rc.label}` : colName(c)}
+                    {colName(c)}
                   </th>
                 );
               })}
@@ -844,18 +1011,23 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                       setSel({ c: 0, r });
                       focusGrid();
                     }}
-                    className={cn("sticky left-0 z-10 cursor-pointer border-r border-b border-[#c8c8c8] bg-[#f3f3f3] text-center text-[12px] font-normal text-[#444]", r >= range.r1 && r <= range.r2 && "bg-[#d3e7da] text-[#185c37]")}
+                    className={cn("sticky left-0 z-50 cursor-pointer border-r border-b border-[#c8c8c8] bg-[#f3f3f3] text-center text-[12px] font-normal text-[#444]", r >= range.r1 && r <= range.r2 && "bg-[#d3e7da] text-[#185c37]")}
                   >
                     {r}
                   </th>
-                  {widths.map((w, c) => {
+                  {shownCols.map(({ c, rc }) => {
+                    if (rc) return refCell(rc, c, r);
+                    const w = widths[c];
                     const a = addr(c, r);
                     if (covered.has(a)) return null;
                     const span = spans.get(a);
                     const cell = sheet.cells[a];
                     const v = value(a);
-                    const numeric = typeof v === "number";
-                    const shown = display(v, cell?.s?.fmt);
+                    // Typed in the fx bar: the cell shows it while it is typed, as in Excel (the user,
+                    // 2026-12-08); Enter / Tab / clicking away saves it, Esc puts the cell back.
+                    const live = a === selA && editing?.via === "bar" ? editing.value : null;
+                    const numeric = live == null && typeof v === "number";
+                    const shown = live ?? display(v, cell?.s?.fmt);
                     const css = cellCss(cell?.s, numeric);
                     const rEnd = r + (span?.rs ?? 1) - 1;
                     const cEnd = c + (span?.cs ?? 1) - 1;
@@ -879,27 +1051,24 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                     else if (!rightL) shadows.push("inset -1px 0 0 #e3e3e3");
                     const pad = cell?.s?.indent ? 4 + cell.s.indent * 9 : undefined;
                     // Left-aligned text runs on over the empty cells to its right, as in Excel.
-                    const cellW = span ? widths.slice(c, c + span.cs).reduce((s, x) => s + x, 0) : w;
+                    const cellW = span ? shownCols.filter((d) => (d.rc ? d.c > c && d.c <= cEnd : d.c >= c && d.c <= cEnd)).reduce((s, d) => s + shownWidth(d), 0) : w;
                     let room = cellW;
                     if (!span && shown && !numeric && (css.textAlign === "left" || !css.textAlign) && !cell?.s?.wrap) {
                       for (let n = c + 1; n < cols && n < c + 8; n++) {
                         const na = addr(n, r);
-                        if (covered.has(na) || spans.has(na) || display(value(na)) !== "") break;
+                        // Not over a reference column standing between the two.
+                        if (refsBefore.has(n) || covered.has(na) || spans.has(na) || display(value(na)) !== "") break;
                         room += widths[n];
                       }
                     }
-                    const rc = !span ? refMap.get(c) : undefined;
-                    const rcHead = Boolean(rc?.headAt?.(r));
-                    const rcCell = rc && !rcHead ? rc.cell(r) : null;
                     const selTop = r === 1 ? 0 : -1;
                     const selLeft = c === 0 ? 0 : -1;
                     return (
                       <td
                         key={c}
                         data-a={a}
-                        colSpan={span?.cs}
+                        colSpan={span ? span.cs + refsInside(c, cEnd) : undefined}
                         rowSpan={span?.rs}
-                        title={rcCell?.title}
                         onMouseDown={(e) => {
                           // A click in the cell being typed in moves the caret, nothing else.
                           if (e.button !== 0 || e.target instanceof HTMLInputElement) return;
@@ -911,9 +1080,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                         onMouseEnter={() => {
                           if (drag.current) select({ c, r }, true);
                         }}
-                        onDoubleClick={() => {
-                          if (!rc) setEditing({ value: raw(a), via: "cell" });
-                        }}
+                        onDoubleClick={() => setEditing({ value: raw(a), via: "cell" })}
                         onContextMenu={(e) => {
                           const items = menu?.({ c, r }) ?? [];
                           if (!items.length) return;
@@ -925,19 +1092,11 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                         style={{
                           ...css,
                           padding: 0,
-                          background: inRange && !isSel ? "rgba(33,115,70,0.10)" : mark?.(a) ? "#fde2e2" : rcHead ? "#969696" : rc ? "#f8fafc" : css.background,
-                          boxShadow: shadows.length ? shadows.join(", ") : rcHead ? "inset 0 0 0 1px #000" : undefined,
+                          background: inRange && !isSel ? "rgba(33,115,70,0.10)" : mark?.(a) ? "#fde2e2" : css.background,
+                          boxShadow: shadows.length ? shadows.join(", ") : undefined,
                         }}
                       >
-                        {rcHead && rc ? (
-                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-1 text-[11px] font-bold text-black" style={{ fontFamily: '"Times New Roman", serif' }}>
-                            {rc.label.toUpperCase()}
-                          </div>
-                        ) : rcCell ? (
-                          <div className="flex h-full w-full items-center justify-center overflow-hidden px-1.5 text-[11.5px] whitespace-nowrap text-[#64748b] italic blur-[0.35px] transition-[filter,color] hover:text-[#334155] hover:blur-none">
-                            {rcCell.text}
-                          </div>
-                        ) : isSel && editing?.via === "cell" ? (
+                        {isSel && editing?.via === "cell" ? (
                           <input
                             autoFocus
                             data-cell-editor
@@ -977,7 +1136,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                         ) : (
                           <>
                             <div
-                              className={cn("pointer-events-none absolute inset-y-0 left-0 flex items-center overflow-hidden px-1", cell?.s?.wrap ? "whitespace-normal" : "whitespace-nowrap", isErr(v) && "text-red-600")}
+                              className={cn("pointer-events-none absolute inset-y-0 left-0 flex items-center overflow-hidden px-1", cell?.s?.wrap ? "whitespace-normal" : "whitespace-nowrap", live == null && isErr(v) && "text-red-600")}
                               style={{
                                 width: room > cellW ? room : "100%",
                                 lineHeight: cell?.s?.wrap ? 1.15 : 1,
@@ -1023,7 +1182,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
           </tbody>
         </table>
       </div>
-      {tabs}
+      {typeof tabs === "function" ? tabs(status) : tabs}
       {suggestOpen && suggestPos ? (
         <ItemSuggestList
           items={suggest.items}

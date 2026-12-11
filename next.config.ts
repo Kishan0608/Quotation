@@ -25,10 +25,17 @@ const nextConfig: NextConfig = {
   // image tools used to clean up photos and to turn scanned PDF pages into pictures.
   serverExternalPackages: ["exceljs", "unpdf", "tesseract.js", "sharp", "@napi-rs/canvas"],
   experimental: {
+    // Client page cache: a page seen in the last 30 s opens again at once, and a page fetched ahead
+    // (a sidebar link that was pointed at) stays ready for a minute. Saving anything clears it
+    // (revalidatePath), and LiveRefresh reloads a cached page whose tables changed meanwhile.
+    staleTimes: { dynamic: 30, static: 60 },
     serverActions: {
       // Excel imports send up to 2,000 validated rows in one action.
       bodySizeLimit: "2mb",
     },
+    // The proxy (src/proxy.ts) holds each request's body; the default 10 MB would cut off several
+    // photos / PDFs of a loading list sent together (/api/loadings/read-file takes up to 30 MB).
+    proxyClientMaxBodySize: "32mb",
   },
   turbopack: {
     rules: {

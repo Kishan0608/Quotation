@@ -5,7 +5,8 @@
  */
 
 /** Where an item's client price came from (shown on the screen, not printed). */
-export type PriceFrom = "last" | "china" | "quotation" | "file" | "typed" | "none";
+/** china_file: the uploaded China file's own price, for an item this client never had that no quotation has (the user, 2026-12-08). */
+export type PriceFrom = "last" | "china" | "quotation" | "file" | "typed" | "none" | "china_file";
 
 export type LoadingItem = {
   description: string;
@@ -43,6 +44,34 @@ export type LoadingContainer = {
   label: string;
   /** "ACTUAL WEIGHT x TONS ON B/L". */
   actual_weight: number | null;
+  /**
+   * The uploaded file's own cells around this container's block on Sheet1, outside the item table
+   * (the client's lines, the shipping line, ACTUAL WEIGHT, "总货值： $45,646" under the table ...),
+   * drawn where the file has them (the user, 2026-12-07: "all text comes, nothing left").
+   */
+  side?: SideCell[];
+  /** The file's widths of the columns right of LENGTH (H, I, J ...), kept on the first container. */
+  side_widths?: number[];
+};
+
+/**
+ * A cell of the uploaded file's Sheet1 outside the item table. Its row goes with its container's
+ * block, so it stays in place when lines are added or removed: `at` "head" = the block's heading row
+ * + r (negative: the rows above it), "total" = the block's totals row + r (the last block's rows
+ * under the table too).
+ */
+export type SideCell = {
+  at: "head" | "total";
+  r: number;
+  /** Column on Sheet1 (0 = A). */
+  c: number;
+  v?: string | number | null;
+  /** A formula; its references are written {{r:c}}, a row from the same anchor and a column. */
+  f?: string;
+  s?: import("./workbook").CellStyle;
+  /** Merged over this many rows / columns (from this cell). */
+  rs?: number;
+  cs?: number;
 };
 
 export type ChargeKind = "commission" | "freight" | "inland" | "loading" | "tax" | "other" | "round";

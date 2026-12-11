@@ -11,10 +11,12 @@ export function priceFromText(i: Pick<LoadingItem, "price_from" | "price_ref" | 
       return `Last given${i.price_ref ? ` · ${i.price_ref}` : ""}`;
     case "china":
       return "China price";
+    case "china_file":
+      return "Uploaded China file's price";
     case "quotation":
       return `Quotation${i.price_ref ? ` · ${i.price_ref}` : ""}`;
     case "file":
-      return "Old file";
+      return `Uploaded file${i.price_ref ? ` · ${i.price_ref}` : ""}`;
     case "typed":
       return i.price == null ? "NO PRICE" : "Typed";
     case "none":

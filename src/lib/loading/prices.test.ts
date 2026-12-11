@@ -6,33 +6,49 @@ import type { LoadingCharge, LoadingItem } from "./types";
 
 const line = (description: string, over: Partial<LoadingItem> = {}): LoadingItem => ({ description, weight_kg: 1, price: null, qty: 10, length: "", actual_weight: "", container: 0, ...over });
 
-describe("the client's price (the user's rule)", () => {
-  // Quotation 18, China loading 17.6, given to this client last time 19.3 -> 19.3.
-  const last = priceBook([
-    { ref: "FPP257", items: [{ description: "165X4.75MM", length: "COMMERCIAL", price: 19.3 }] },
-    { ref: "FPP230", items: [{ description: "165X4.75MM", length: "COMMERCIAL", price: 18.9 }, { description: "6\"X3\"XSCH40 REDUCER", length: "CONCENTRIC", price: 17 }] },
-  ]);
-  const quotation = priceBook([{ ref: "QT-2026-0012", items: [{ description: "165X4.75MM", length: "440MM", price: 18 }, { description: "114X3.5MM", length: "300MM", price: 7.1 }] }]);
+describe("the client's price (the user's rule, 2026-12-08: only from the files uploaded)", () => {
+  // Quotation 18, China loading 17.6, given to this client last time 19.3 -> 17.6: the uploaded file's price.
+  const quotation = priceBook([{ ref: "QT-2026-0012", items: [{ description: "165X4.75MM", length: "440MM", price: 18 }, { description: "114X3.5MM", length: "300MM", price: 7.1 }, { description: "6\"X3\"XSCH40 REDUCER", length: "CONCENTRIC", price: 17 }] }]);
 
-  it("the price this client got last time wins over the quotation and the China price", () => {
-    const [a] = applyClientPrices([line("165X4.75MM", { china_price: 17.6, length: "COMMERCIAL" })], { last, quotation });
-    assert.deepEqual([a.price, a.price_from, a.price_ref], [19.3, "last", "FPP257"]);
+  it("the uploaded China file's own price wins over the quotation (nothing from the party's old loadings)", () => {
+    const [a] = applyClientPrices([line("165X4.75MM", { china_price: 17.6, length: "COMMERCIAL" })], quotation);
+    assert.deepEqual([a.price, a.price_from, a.price_ref], [17.6, "china_file", undefined]);
+    // A line priced "last" before the rule changed takes the file's price too.
+    const [b] = applyClientPrices([line("165X4.75MM", { china_price: 17.6, price: 19.3, price_from: "last", price_ref: "FPP257" })], quotation);
+    assert.deepEqual([b.price, b.price_from], [17.6, "china_file"]);
   });
 
-  it("an item the client never had takes the quotation's price; neither: empty and red", () => {
-    const [b, c] = applyClientPrices([line("114X3.5MM", { china_price: 6.7 }), line("89X4.25MM", { china_price: 4.5 })], { last, quotation });
+  it("a line the file gives no price takes the uploaded quotation's; neither: empty and red", () => {
+    const [b, c, d] = applyClientPrices([line("114X3.5MM"), line("89X4.25MM", { china_price: 0 }), line("TYPED NEW ITEM")], quotation);
     assert.deepEqual([b.price, b.price_from, b.price_ref], [7.1, "quotation", "QT-2026-0012"]);
     assert.deepEqual([c.price, c.price_from], [null, "none"]);
+    assert.deepEqual([d.price, d.price_from], [null, "none"]);
   });
 
-  it("a party billed at the China price gets the China file's price; typed prices stay", () => {
-    const [a, t] = applyClientPrices([line("165X4.75MM", { china_price: 17.6 }), line("114X3.5MM", { price: 8, price_from: "typed" })], { last, quotation }, true);
-    assert.deepEqual([a.price, a.price_from], [17.6, "china"]);
+  it("typed prices stay; a line priced from the inventory keeps saying so", () => {
+    const [t, inv] = applyClientPrices([line("114X3.5MM", { price: 8, price_from: "typed", china_price: 6.7 }), line("60X4MM", { price: 1.85, price_from: "china", china_price: 1.85 })], quotation);
     assert.deepEqual([t.price, t.price_from], [8, "typed"]);
+    assert.deepEqual([inv.price, inv.price_from], [1.85, "china"]);
   });
 
-  it("concentric and eccentric reducers keep their own prices", () => {
-    const [con, ecc] = applyClientPrices([line("6\"X3\"XSCH40 REDUCER", { length: "CONCENTRIC" }), line("6\"X3\"XSCH40 REDUCER", { length: "ECCENTRIC" })], { last, quotation });
+  it("lines typed or picked from the inventory: the uploaded quotation's price, else the inventory's", () => {
+    const stock = new Set([0, 1, 2]);
+    const [q, inv, none] = applyClientPrices([line("114X3.5MM", { china_price: 6.7 }), line("60X4MM", { china_price: 1.85 }), line("NEW")], quotation, stock);
+    assert.deepEqual([q.price, q.price_from], [7.1, "quotation"]);
+    assert.deepEqual([inv.price, inv.price_from], [1.85, "china"]);
+    assert.deepEqual([none.price, none.price_from], [null, "none"]);
+  });
+
+  it("lines that took the China file's price don't make the party a China-price party", () => {
+    const fromFile = (d: string, p: number) => line(d, { price: p, china_price: p, price_from: "china_file" });
+    const firstLoading = { items: [fromFile("A", 1), fromFile("B", 2), fromFile("C", 3), fromFile("D", 4)] };
+    assert.equal(billedAtChinaPrice([firstLoading]), false);
+    const chinaParty = { items: ["A", "B", "C", "D"].map((d, k) => line(d, { price: k + 1, china_price: k + 1, price_from: "china" })) };
+    assert.equal(billedAtChinaPrice([chinaParty]), true);
+  });
+
+  it("concentric and eccentric reducers keep their own quotation prices", () => {
+    const [con, ecc] = applyClientPrices([line("6\"X3\"XSCH40 REDUCER", { length: "CONCENTRIC" }), line("6\"X3\"XSCH40 REDUCER", { length: "ECCENTRIC" })], quotation);
     assert.equal(con.price, 17);
     assert.equal(ecc.price, null);
   });
@@ -129,6 +145,23 @@ describe("the party of an uploaded China file", () => {
     assert.equal(guessParty(rows, "FPP301 NEW 1ST SHIPMENT", "DEEPAK PIPE FITTING CO."), "NIKHIL (DEEPAK)");
     assert.equal(guessParty(rows, "FPP302 NEW 1ST SHIPMENT", "SKF IRON AND MINING PRIVATE LIMITED"), null, "two parties use this name");
     assert.equal(guessParty([{ party: "BALAJI (KOL)", title: "OLD", customer_name: "" }], "FPP290 BALAJI 5TH SHIPMENT", ""), "BALAJI (KOL)");
+  });
+
+  it("two parties with one mark: the one with the file's client (2026-12-08: FPP295 KA(CHENNAI) went to S.K & SONS' KA)", async () => {
+    const { guessParty } = await import("./defaults");
+    // As saved, newest first: KA is S.K & SONS (FPP247), KACHENNAI is SKF IRON (FPP243).
+    const ka = [
+      { party: "B18", title: "FPP278 C-A(KRISHNA) 55TH  SHIPMENT", customer_name: "D P GLOBAL TRADE" },
+      { party: "KA", title: "FPP247 KA 10TH SHIPMENT", customer_name: "S.K & SONS" },
+      { party: "KACHENNAI", title: "FPP243 KA 9TH SHIPMENT", customer_name: "SKF IRON AND MINING PRIVATE LIMITED" },
+      { party: "KA", title: "FPP208 KA SHIPMENT", customer_name: "SKF IRON AND MINING PRIVATE LIMITED" },
+    ];
+    const title = "FPP295 KA 12TH SHIPMENT(LOADING FROM WAREHOUSE-1)";
+    assert.equal(guessParty(ka, title, "SKF IRON AND MINING PRIVATE LIMITED"), "KACHENNAI");
+    assert.equal(guessParty(ka, title, "S.K & SONS"), "KA");
+    assert.equal(guessParty(ka, title, ""), "KA", "no client: the newest with the mark, as before");
+    assert.equal(guessParty(ka, title, "SOMEONE NEW"), "KA", "a client none of them has: the newest with the mark");
+    assert.equal(guessParty(ka, "FPP294 CA(KRISHNA) 58TH  SHIPMENT（LOADING FROM WAREHOUS-2)", "D P GLOBAL TRADE"), "B18");
   });
 });
 

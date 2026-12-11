@@ -93,7 +93,17 @@ function findHeader(lines: Box[][]) {
 }
 
 /** A table's columns, kept for the next page when the table goes on there without its headings. */
-export type TableColumns = { edges: number[]; count: number; itemCol: number; qtyCol: number; codeCol: number; noteCol: number; wtCol: number };
+export type TableColumns = {
+  edges: number[];
+  count: number;
+  itemCol: number;
+  qtyCol: number;
+  codeCol: number;
+  noteCol: number;
+  wtCol: number;
+  /** More item columns right after the item one (SIZE | DESCRIPTION): read together as the item. */
+  itemMore?: number[];
+};
 
 /**
  * Turns the words of a page (from the PDF text or from OCR) into item lines. A table with an
@@ -117,13 +127,21 @@ export function boxesToCandidates(lines: Box[][], carry?: TableColumns): { candi
   const h = median(lines[hi].map(height)) || 10;
   const itemCol = cols.findIndex((c) => ITEM_H.test(c.title));
   if (itemCol < 0) return byLine();
+  const qtyCol = cols.findIndex((c) => QTY_H.test(c.title));
+  const codeCol = cols.findIndex((c, i) => i !== itemCol && CODE_H.test(c.title));
+  const noteCol = cols.findIndex((c, i) => i !== itemCol && NOTE_H.test(c.title));
+  const wtCol = cols.findIndex((c, i) => i !== itemCol && /^(wt|weight)\b/i.test(c.title));
+  // The item over two headed columns (SIZE | DESCRIPTION: 2" | FLANGE 30#) is one item (2026-12-08).
+  const itemMore: number[] = [];
+  for (let k = itemCol + 1; k < cols.length && ITEM_H.test(cols[k].title) && ![qtyCol, codeCol, noteCol, wtCol].includes(k); k++) itemMore.push(k);
   const columns: TableColumns = {
     count: cols.length,
     itemCol,
-    qtyCol: cols.findIndex((c) => QTY_H.test(c.title)),
-    codeCol: cols.findIndex((c, i) => i !== itemCol && CODE_H.test(c.title)),
-    noteCol: cols.findIndex((c, i) => i !== itemCol && NOTE_H.test(c.title)),
-    wtCol: cols.findIndex((c, i) => i !== itemCol && /^(wt|weight)\b/i.test(c.title)),
+    qtyCol,
+    codeCol,
+    noteCol,
+    wtCol,
+    itemMore,
     // Column edges: halfway between headings, except around the item column. Item names are
     // left-aligned under a heading that may be centred, so that column starts right after the
     // column before it and reaches up to the next heading.
@@ -140,7 +158,7 @@ export function boxesToCandidates(lines: Box[][], carry?: TableColumns): { candi
  * with a number in the item or quantity cell are items (not the letterhead or page footer).
  */
 function readRows(lines: Box[][], columns: TableColumns, headerBottom: number, goesOn: boolean) {
-  const { edges, count, itemCol, qtyCol, codeCol, noteCol, wtCol } = columns;
+  const { edges, count, itemCol, qtyCol, codeCol, noteCol, wtCol, itemMore = [] } = columns;
   const colOf = (b: Box) => {
     const x = cx(b);
     let i = 0;
@@ -153,14 +171,14 @@ function readRows(lines: Box[][], columns: TableColumns, headerBottom: number, g
     const cells: Box[][] = Array.from({ length: count }, () => []);
     for (const b of line) cells[colOf(b)].push(b);
     const text = (i: number) => (i < 0 ? "" : cells[i].map((b) => b.text).join(" ").trim());
-    const item = text(itemCol);
+    const item = [itemCol, ...itemMore].map(text).filter(Boolean).join(" ");
     if (STOP.test(item) || STOP.test(line.map((b) => b.text).join(" "))) break;
     if (!item) continue;
     const qtyText = text(qtyCol);
     if (goesOn && !/\d/.test(item) && !/\d/.test(qtyText)) continue;
     const qty = qtyCol >= 0 ? readNumber(qtyText) : null;
     const weight = wtCol >= 0 ? readNumber(text(wtCol)) : null;
-    const used = [itemCol, codeCol, noteCol].flatMap((i) => (i < 0 ? [] : cells[i]));
+    const used = [itemCol, ...itemMore, codeCol, noteCol].flatMap((i) => (i < 0 ? [] : cells[i]));
     candidates.push({
       text: [text(codeCol), item, text(noteCol)].filter(Boolean).join(" ").slice(0, 200),
       name: item,

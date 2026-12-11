@@ -5,6 +5,10 @@ import { useEffect } from "react";
 
 const EVERY_MS = 10_000;
 
+/** The last change stamps seen per table list, kept while the app is open: a page shown again from
+ * the client cache is reloaded at once when its tables changed while it was away. */
+const seen = new Map<string, string>();
+
 /**
  * Keeps a page's data current without a manual refresh: every few seconds (and when the tab is
  * shown again) it asks whether the listed tables changed - here or on another PC - and reloads
@@ -15,7 +19,7 @@ export function LiveRefresh({ tables }: { tables: ("inventory" | "customers" | "
   const key = tables.join(",");
 
   useEffect(() => {
-    let last: string | null = null;
+    let last: string | null = seen.get(key) ?? null;
     let busy = false;
     const check = async () => {
       if (document.hidden || busy) return;
@@ -26,6 +30,7 @@ export function LiveRefresh({ tables }: { tables: ("inventory" | "customers" | "
         const stamp = JSON.stringify(((await res.json()) as { stamps?: unknown }).stamps ?? null);
         if (last != null && stamp !== last) router.refresh();
         last = stamp;
+        seen.set(key, stamp);
       } catch {
         // offline for a moment: the next check catches up
       } finally {

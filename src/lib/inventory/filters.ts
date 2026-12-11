@@ -5,6 +5,8 @@ export const INVENTORY_SORTS = {
   weight: "weight_kg",
   price: "unit_price",
   quantity: "stock_qty",
+  // The Updated column (2026-12-08); Created sorts by "added".
+  updated: "updated_at",
 } as const;
 export type InventorySort = keyof typeof INVENTORY_SORTS;
 export const DEFAULT_SORT: InventorySort = "added";

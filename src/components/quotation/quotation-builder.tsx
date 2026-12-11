@@ -587,7 +587,7 @@ export function QuotationBuilder(props: BuilderProps) {
             </Button>
           ) : null}
           {!readOnly ? (
-            <Button variant="outline" onClick={() => setImportOpen(true)} data-shortcut="i" aria-keyshortcuts="I" title="Import items from an Excel, CSV, PDF or photo (I)">
+            <Button variant="outline" onClick={() => setImportOpen(true)} data-shortcut="i" aria-keyshortcuts="I" title="Import items from an Excel, CSV, PDF or photo">
               <FileUp /> Import
             </Button>
           ) : null}

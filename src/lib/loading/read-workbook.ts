@@ -4,8 +4,8 @@ import { codeInTitle, DEFAULT_SERIES, loadingCode, parseLoadingCode } from "./co
 import { guessParty, titleCode } from "./defaults";
 import { ACT, INVOICE_SHEETS, readActInv, withoutRateCell } from "./invoice-sheets";
 import { sheet1Virtual } from "./sheet1";
-import { DEFAULT_DESCRIPTION, type LoadingDoc } from "./types";
-import { evaluate, parseAddr, unresolveNames, type Border, type CellStyle, type WbCell, type WbSheet, type Workbook } from "./workbook";
+import { DEFAULT_DESCRIPTION, type LoadingDoc, type SideCell } from "./types";
+import { evaluate, mapRefs, parseAddr, unresolveNames, type Border, type CellStyle, type WbCell, type WbSheet, type Workbook } from "./workbook";
 import { readLoadingSheet, type Cell, type LoadingSheet } from "./china-file";
 
 /** A worksheet as rows of plain values (row 0 = Excel row 1, column 0 = A). */
@@ -27,12 +27,132 @@ export function sheetRows(ws: Worksheet): Cell[][] {
  */
 export function readLoadingWorkbook(wb: ExcelWorkbook): LoadingSheet | null {
   let best: LoadingSheet | null = null;
+  let bestWs: Worksheet | null = null;
   for (const ws of wb.worksheets) {
     if (ws.state === "hidden" || ws.state === "veryHidden") continue;
     const sheet = readLoadingSheet(sheetRows(ws));
-    if (sheet.items.length && (!best || sheet.items.length > best.items.length)) best = sheet;
+    if (sheet.items.length && (!best || sheet.items.length > best.items.length)) {
+      best = sheet;
+      bestWs = ws;
+    }
+  }
+  if (best && bestWs) {
+    const { side, widths } = sideCells(bestWs, best);
+    best.containers = best.containers.map((c, i) => ({ ...c, ...(side[i]?.length ? { side: side[i] } : {}), ...(i === 0 && widths.length && side.some((s) => s.length) ? { side_widths: widths } : {}) }));
   }
   return best;
+}
+
+const SIDE_HEADING = /ACTUAL|THICK|WEIGHT/i;
+
+/**
+ * The file's cells around the item table (the user, 2026-12-07: "all text comes below and the side,
+ * nothing left"): the client's lines, the shipping line / B/L / container type, ACTUAL WEIGHT on the
+ * totals rows, "总货值： $45,646" under the table ... with their styles and merges, placed as on the
+ * client's Sheet1: a China sheet's ITEMS..LENGTH become A..G and the columns after its TOTAL become H..,
+ * as the user's staff copy them (SUPPLIER, ITEMS NO., LOADING CHARGES and TOTAL are the China
+ * team's own and are left out, with "LOADING CHARGES AND TAKE WEIGHT+" under them). The table itself
+ * (title, date lines, headings, lines, totals, the measured wall) is drawn from the loading.
+ */
+export function sideCells(ws: Worksheet, sheet: LoadingSheet): { side: SideCell[][]; widths: number[] } {
+  const { heads, totals, grand, table, side } = sheet.frame;
+  const out: SideCell[][] = sheet.containers.map(() => []);
+  if (!heads.length || side == null) return { side: out, widths: [] };
+  const colOf = (sc: number): number | null => {
+    const k = table.indexOf(sc);
+    if (k >= 0) return k;
+    return sc >= side ? 7 + (sc - side) : null;
+  };
+  const last = heads.length - 1;
+  // Under this row the table's columns hold free text (总货值 ...).
+  const tableEnd = grand ?? totals[last] ?? null;
+  const anchorOf = (R: number): { b: number; at: SideCell["at"]; r: number } => {
+    if (R < heads[0]) return { b: 0, at: "head", r: R - heads[0] };
+    let b = 0;
+    heads.forEach((h, i) => {
+      if (h <= R) b = i;
+    });
+    const t = totals[b];
+    return t != null && R >= t ? { b, at: "total", r: R - t } : { b, at: "head", r: R - heads[b] };
+  };
+  const merges = new Map<string, { r1: number; c1: number; r2: number; c2: number }>();
+  const rawMerges = (ws.model as { merges?: unknown } | undefined)?.merges;
+  for (const m of Array.isArray(rawMerges) ? rawMerges : []) {
+    const [a, b] = String(m).toUpperCase().split(":");
+    const p = parseAddr(a ?? "");
+    const q = parseAddr(b ?? "");
+    if (p && q) merges.set(a, { r1: p.r - 1, c1: p.c, r2: q.r - 1, c2: q.c });
+  }
+  let maxCol = -1;
+  ws.eachRow({ includeEmpty: false }, (row, rn) => {
+    const R = rn - 1;
+    if (R > 600) return;
+    row.eachCell({ includeEmpty: false }, (cell, cn) => {
+      if (cell.isMerged && cell.master.address !== cell.address) return;
+      const c = colOf(cn - 1);
+      if (c == null || c > 59) return;
+      const pos = anchorOf(R);
+      if (pos.r < -60 || pos.r > 500 || out[pos.b].length >= 400) return;
+      const shown = cellToValue(cell.value);
+      const textOf = typeof shown === "string" ? shown.trim() : "";
+      if (shown == null || shown === "" || (typeof shown === "string" && !textOf)) return;
+      // The table itself comes from the loading; its columns are free only under it.
+      if (c < 7 && !(tableEnd != null && R > tableEnd)) return;
+      // H on the heading row and the lines is the measured wall (the lines' own).
+      if (c === 7 && pos.at === "head" && pos.r >= 0 && (pos.r > 0 || SIDE_HEADING.test(textOf))) return;
+      let rs = 1;
+      let cs = 1;
+      const m = merges.get(cell.address.toUpperCase());
+      if (m) {
+        const c2 = colOf(m.c2);
+        // A merge over the China team's own columns ("LOADING CHARGES AND TAKE WEIGHT+") stays out.
+        if (c2 == null || c2 - c !== m.c2 - m.c1) return;
+        rs = m.r2 - m.r1 + 1;
+        cs = m.c2 - m.c1 + 1;
+      }
+      const x: SideCell = { at: pos.at, r: pos.r, c };
+      const { f } = readCellValue(cell.value);
+      const formula = f ? sideFormula(f, pos, colOf, anchorOf) : null;
+      if (formula) x.f = formula;
+      else x.v = typeof shown === "string" ? shown.slice(0, 2000) : shown;
+      const s = readCellStyle(cell as Parameters<typeof readCellStyle>[0]);
+      if (s) x.s = s;
+      if (rs > 1) x.rs = Math.min(rs, 60);
+      if (cs > 1) x.cs = Math.min(cs, 60);
+      out[pos.b].push(x);
+      maxCol = Math.max(maxCol, c + cs - 1);
+    });
+  });
+  const widths: number[] = [];
+  for (let c = 7; c <= maxCol; c++) {
+    const w = ws.getColumn(side + (c - 7) + 1).width;
+    widths.push(typeof w === "number" && Number.isFinite(w) ? Math.min(255, Math.max(0, w)) : 9.1);
+  }
+  return { side: out, widths };
+}
+
+/**
+ * A side cell's formula with its references written {{r:c}} (a row from the same anchor, a Sheet1
+ * column), so it follows the block: N22 "=M22" -> "={{0:8}}" -> "=I23" when the totals row is 23.
+ * null (the value is kept instead) when it points into the table or another block.
+ */
+function sideFormula(f: string, pos: { b: number; at: SideCell["at"] }, colOf: (sc: number) => number | null, anchorOf: (R: number) => { b: number; at: SideCell["at"]; r: number }): string | null {
+  let ok = true;
+  const one = (ref: string) => {
+    const p = parseAddr(ref.replace(/\$/g, "").toUpperCase());
+    const c = p ? colOf(p.c) : null;
+    const at = p ? anchorOf(p.r - 1) : null;
+    if (!p || c == null || !at || at.b !== pos.b || at.at !== pos.at) {
+      ok = false;
+      return ref;
+    }
+    return `{{${at.r}:${c}}}`;
+  };
+  const out = mapRefs(f, (sheet, ref) => {
+    if (sheet) ok = false;
+    return ref.split(":").map(one).join(":");
+  });
+  return ok ? out.slice(0, 2000) : null;
 }
 
 const VALID_ADDR = /^[A-Z]{1,3}\d{1,4}$/;

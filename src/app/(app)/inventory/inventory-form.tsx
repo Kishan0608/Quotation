@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/field";
-import { fmtMoney, fmtWeight, parseNumber, round2 } from "@/lib/format";
+import { fmtDateTime, fmtMoney, fmtWeight, parseNumber, round2 } from "@/lib/format";
 import type { InventoryItemRow } from "@/lib/supabase/database.types";
 import { createInventoryItem, updateInventoryItem } from "./actions";
 
@@ -148,6 +148,19 @@ export function InventoryForm({ mode, baseCurrency, onClose, onSaved }: Props) {
               {baseCurrency} {fmtMoney((price ?? 0) * qty)}
             </dd>
           </div>
+          {mode.kind === "edit" ? (
+            // When the item was added (or imported) and last changed (the user, 2026-12-08).
+            <>
+              <div>
+                <dt className="text-xs text-slate-500">Created</dt>
+                <dd className="font-medium text-slate-800">{fmtDateTime(mode.item.created_at) || "—"}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">Updated</dt>
+                <dd className="font-medium text-slate-800">{fmtDateTime(mode.item.updated_at) || "—"}</dd>
+              </div>
+            </>
+          ) : null}
         </dl>
 
         <Field label="Note / Length" htmlFor="f-note" error={errors.note}>

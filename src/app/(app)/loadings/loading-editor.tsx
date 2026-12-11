@@ -3,22 +3,22 @@
 import { loadCustomerPriceHistory } from "@/app/(app)/quotations/actions";
 import { Container, FileSpreadsheet, Save, Upload } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
 import { toast } from "sonner";
 import { fetchLiveRate } from "@/components/quotation/exchange-rate";
 import { newKey } from "@/components/quotation/line-utils";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { LoadingOverlay } from "@/components/ui/loading-overlay";
 import type { PriceRefEntry } from "@/lib/data/quotations";
-import { loadXlsx } from "@/lib/excel-load";
 import { fmtMoney, fmtNumber, parseNumber } from "@/lib/format";
 import { invoiceNoFor } from "@/lib/loading/calc";
 import { codeInTitle, loadingCode, parseLoadingCode, titleWithCode } from "@/lib/loading/code";
-import { blankContainer, lengthsFor, shipmentOrdinal, titleMarkWords, withPartyDetails } from "@/lib/loading/defaults";
-import { ACT, buildInvoiceSheets, growTableSheet, lockedArea, nextInvoiceSheets, rateOf, readActInv, syncSheetLines, withContainers, withoutRateCell, withRate } from "@/lib/loading/invoice-sheets";
-import { inrRateOf, inrSheetOf, syncInrSheet } from "@/lib/loading/sheet2";
+import { blankContainer, lengthsFor, titleMarkWords, withPartyDetails } from "@/lib/loading/defaults";
+import { ACT, buildInvoiceSheets, fixedUsdAmount, growTableSheet, lockedArea, nextInvoiceSheets, rateOf, syncSheetLines, takesGoodsValue, withContainers, withGoodsValue, withoutPanelLines, withoutRateCell, withRate } from "@/lib/loading/invoice-sheets";
+import type { LoadingFileRead } from "@/lib/loading/read-file";
+import { checkNote } from "@/lib/loading/scan-check";
+import { inrRateOf, inrSheetName, inrSheetOf, syncInrSheet, withoutInrSheet } from "@/lib/loading/sheet2";
 import { applyClientPrices, clientLength, itemKey, keepsChinaLengths, priceBook, type PriceBook } from "@/lib/loading/prices";
 import { buildSheet1, SHEET1_FIELDS, type ItemField } from "@/lib/loading/sheet1";
 import { isBlankItem, needsPrice, priceFromText, type KeyedItem } from "@/lib/loading/sheet-lines";
@@ -27,13 +27,14 @@ import type { CustomerPick } from "@/lib/customers/schema";
 import type { PickerItem } from "@/lib/inventory/types";
 import type { LoadingContainer, LoadingDoc, LoadingItem } from "@/lib/loading/types";
 import { evaluate, evaluateFormula, parseAddr, resolveNames, unresolveNames, type VirtualSheet, type WbCell, type Workbook } from "@/lib/loading/workbook";
-import { importOldLoadingsFromDisk, loadingStart, loadPartyDefaults, oldLoadingsOnDisk, quotationForLoading, saveLoading, type PartyDefaults, type QuotationPick } from "./actions";
-import { QuotationPicker } from "./quotation-pick";
+import { importOldLoadingsFromDisk, loadingStart, loadPartyDefaults, oldLoadingsOnDisk, saveLoading, type PartyDefaults } from "./actions";
+import { ChinaFileDialog } from "./china-file-dialog";
+import { AddQuotationButton } from "./quotation-pick";
 import { LoadingRibbonFields, type ConsigneeOption } from "./ribbon-fields";
 import { ExcelTabs, WorkbookGrid, type MenuItem } from "./workbook-grid";
 
 type Party = { party: string; title: string; customer_name: string; consignee: string };
-type Props = { id: string | null; initial: LoadingDoc; parties: Party[]; stats?: { totalLoadings: number; totalContainers: number; partyNo?: number | null } };
+type Props = { id: string | null; initial: LoadingDoc; parties: Party[] };
 
 /** The loading while it is edited: items keyed to their rows on Sheet1, and its invoice sheets. */
 type Doc = Omit<LoadingDoc, "items" | "sheets"> & { items: KeyedItem[]; sheets: Workbook };
@@ -116,10 +117,37 @@ function parseDateLine(text: string): Pick<LoadingContainer, "date" | "number" |
   return { date: m[1] ? `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}` : "", number: (m[4] ?? "").replace(/\s/g, "").toUpperCase(), label: (m[5] ?? "").trim() };
 }
 
-export function LoadingEditor({ id, initial, parties, stats }: Props) {
+/**
+ * Files read from PDFs or pictures: a line under the success message (the user took a separate
+ * message for an error, 2026-12-08, as it covered the success one). A picture's read says what its
+ * sums came to (scan-check.ts): every line adds up, what was put right, or the lines to check.
+ */
+function scanCheck(reads: LoadingFileRead[]): string | undefined {
+  const out: string[] = [];
+  for (const got of reads) {
+    if (got.how === "text") out.push(`Read from ${got.label}: check the lines against it.`);
+    else if (got.how !== "file") {
+      const said = got.check ? checkNote(got.check, got.check.reads) : "";
+      const names = got.how === "ocr" && said && !got.check?.doubts.length ? " Check the item names against it." : "";
+      out.push(`Read from ${got.label}${got.how === "ocr" ? " (OCR)" : ""}: ${said ? `${said}${names}` : "check the quantities and prices against it."}`);
+    }
+    if (got.note) out.push(got.note);
+  }
+  return out.length ? out.join(" ") : undefined;
+}
+/** Files of an upload that were left out, and why (one message for all of them). */
+function leftOutNote(left: { name: string; why: string }[]) {
+  if (left.length) toast.warning(`Left out: ${left.map((f) => `${f.name} (${f.why.replace(/\.$/, "")})`).join("; ")}.`);
+}
+/** The reader's own message for a file it can't take (too big, wrong kind, empty), else `fallback`. */
+const fileError = (e: unknown, fallback: string) => (e instanceof Error && e.name === "LoadingFileError" ? e.message : fallback);
+
+export function LoadingEditor({ id, initial, parties }: Props) {
   const router = useRouter();
   // A "1 USD = RMB" rate cell from before goes: its rate is typed into the formulas, as on the user's files.
-  const [doc, setDoc] = useState<Doc>(() => ({ ...initial, items: withKeys(initial.items), sheets: withoutRateCell(initial.sheets ?? buildInvoiceSheets(initial), initial.usd_rate) }));
+  // A saved loading opens with no item lines on the INVOICE / Packing List (the user, 2026-12-08:
+  // lines the panel wrote there before are cleared) and the INVOICE's USD Amount showing ACT INV's.
+  const [doc, setDoc] = useState<Doc>(() => ({ ...initial, items: withKeys(initial.items), sheets: withoutPanelLines(withoutRateCell(initial.sheets ?? buildInvoiceSheets(initial), initial.usd_rate)) }));
   const [history, setHistory] = useState<{ past: Snapshot[]; future: Snapshot[] }>({ past: [], future: [] });
   // Tabs as in the files (Performa … C.O), then Sheet1, then the sheets added with +.
   const fileSheets = doc.sheets.sheets.filter((s) => FILE_SHEETS.includes(s.name));
@@ -133,12 +161,15 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
   const [quote, setQuote] = useState<{ ref: string; book: PriceBook } | null>(null);
   const [priceHistory, setPriceHistory] = useState<{ quotes: Map<string, PriceRefEntry>; loadings: Map<string, PriceRefEntry> } | null>(null);
   const [busy, setBusy] = useState<"save" | "file" | "quote" | "party" | "xlsx" | "rate" | "inr" | "import" | null>(null);
+  /** The RMB -> INR rate typed while Sheet2 is not ticked (it is used when the box is ticked). */
+  const [inrDraft, setInrDraft] = useState<number | null>(null);
   /** The question asked when a file comes in and no loading is saved yet (the old loadings first?). */
   const [askImport, setAskImport] = useState<{ count: number; answer: (yes: boolean) => void } | null>(null);
   /** The saved loading coming back from the server after a save. */
   const [reloading, startReload] = useTransition();
   const [toDelete, setToDelete] = useState<number | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
+  /** The China loading file window (a drop box like the quotation's Import). */
+  const [chinaOpen, setChinaOpen] = useState(false);
   const activeTab = Math.min(tab, tabNames.length - 1);
   const onSheet1 = activeTab === sheet1Tab;
 
@@ -158,16 +189,30 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
     };
   }, []);
   const lines = useMemo(() => (stock?.length ? fillThickness(doc.items, stock) : doc.items), [doc.items, stock]);
+  // A line whose item is not in the inventory is red on Sheet1, from a file as when typed by hand
+  // (the user, 2026-12-07). The same item = the same name, Chinese remarks aside (itemKey).
+  const stockKeys = useMemo(() => (stock?.length ? new Set(stock.map((s) => itemKey(s.description))) : null), [stock]);
+  const notInStock = useCallback((it: Pick<LoadingItem, "description">) => Boolean(stockKeys && it.description.trim() && !stockKeys.has(itemKey(it.description))), [stockKeys]);
 
   // Sheet1 from the lines, then the invoice sheets worked out with it (E16 = Sheet1's total ...).
   const plain = useMemo(() => stripKeys({ ...doc, items: lines }), [doc, lines]);
   const blNo = String(cellValue(doc.sheets, ACT, "D9") ?? "");
-  const sheet1 = useMemo(() => buildSheet1({ ...doc, items: lines }), [doc, lines]);
+  // The B/L no. lives in ACT INV (D9); Sheet1's file details show it under the shipping line.
+  const sheet1 = useMemo(() => buildSheet1({ ...doc, bl_no: blNo || doc.bl_no, items: lines }), [doc, blNo, lines]);
   const sheet1Value = useMemo(() => evaluate({ sheets: [sheet1.sheet] }), [sheet1]);
   const virtual = useMemo<VirtualSheet[]>(() => [{ name: SHEET1, get: (a) => sheet1Value(SHEET1, a.replace(/\$/g, "").toUpperCase()), names: sheet1.names }], [sheet1Value, sheet1.names]);
   const value = useMemo(() => evaluate(doc.sheets, virtual), [doc.sheets, virtual]);
-  const read = useMemo(() => readActInv(doc.sheets, value), [doc.sheets, value]);
   const itemByKey = useMemo(() => new Map(doc.items.map((i) => [i.key, i])), [doc.items]);
+  /** Where the user dragged Prev. Quote / Prev. Loading: before this Sheet1 column. */
+  const [refAt, setRefAt] = useState<Record<string, number>>({});
+  // Prev. Quote: the quotation file uploaded here first (the user uploads it to compare its rates,
+  // 2026-12-08), then the client's quotations saved in the panel.
+  const quoteRefs = useMemo(() => {
+    if (!quote?.book.size) return priceHistory?.quotes;
+    const m = new Map<string, PriceRefEntry>(priceHistory?.quotes ?? []);
+    for (const [k, v] of quote.book) m.set(k, { price: v.price, ref: v.ref, date: null });
+    return m;
+  }, [quote, priceHistory]);
   const sheet1RefCols = useMemo(() => {
     const heads = new Set(sheet1.layout.blocks.map((b) => b.headRow));
     const lookup = (map: Map<string, PriceRefEntry> | undefined, r: number) => {
@@ -182,11 +227,22 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       const title = [hit.ref, `¥${fmtMoney(hit.price)}`, hit.date].filter(Boolean).join(" · ");
       return { text, title };
     };
+    // After the sheet's own columns (after the file's client / shipping block when it has one), or
+    // where the user dragged them to compare the rates (2026-12-07; only on the screen, until reload).
+    const end = sheet1.sheet.cols;
     return [
-      { col: 8, label: "Prev. Quote", width: 150, headAt: (r: number) => heads.has(r), cell: (r: number) => lookup(priceHistory?.quotes, r) },
-      { col: 9, label: "Prev. Loading", width: 150, headAt: (r: number) => heads.has(r), cell: (r: number) => lookup(priceHistory?.loadings, r) },
+      { col: refAt["Prev. Quote"] ?? end, label: "Prev. Quote", width: 150, headAt: (r: number) => heads.has(r), cell: (r: number) => lookup(quoteRefs, r) },
+      { col: refAt["Prev. Loading"] ?? end, label: "Prev. Loading", width: 150, headAt: (r: number) => heads.has(r), cell: (r: number) => lookup(priceHistory?.loadings, r) },
     ];
-  }, [sheet1, itemByKey, priceHistory]);
+  }, [sheet1, itemByKey, priceHistory, quoteRefs, refAt]);
+  const moveRefCol = useCallback((label: string, before: number | null) => {
+    setRefAt((m) => {
+      const next = { ...m };
+      if (before == null) delete next[label];
+      else next[label] = before;
+      return next;
+    });
+  }, []);
 
   /** A change that Ctrl+Z can undo. */
   const commit = useCallback((change: (d: Doc) => Doc) => {
@@ -199,6 +255,8 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
           // A new USD rate typed into ACT INV: the INVOICE's unit prices follow it.
           next = { ...next, sheets: syncSheetLines(next.sheets, next) };
         }
+        // Another customer: Sheet2's tab takes its name.
+        if (inrSheetOf(next.sheets) && inrSheetName(next) !== inrSheetName(d)) next = { ...next, sheets: syncInrSheet(next.sheets, next) };
         setHistory((h) => ({ past: [...h.past.slice(-99), snapshot(d)], future: [] }));
       }
       return next;
@@ -256,9 +314,13 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
     if (parsed.series !== doc.series || parsed.loading_no !== doc.loading_no) setNameOrDate(parsed);
   };
 
-  /** The party's price rule on the lines that follow it (or on the lines `only` names). */
-  const price = <T extends LoadingItem>(items: T[], d: PartyDefaults | null, q: PriceBook | null, only?: Set<number>): T[] => {
-    const ruled = applyClientPrices(items, { last: new Map(d?.prices ?? []), quotation: q ?? new Map() }, d?.chinaPrice ?? false);
+  /**
+   * The price rule on the lines that follow it (or on the lines `only` names): the uploaded file's
+   * own price, else the quotation uploaded here (`q`), else red. `stock`: lines typed or picked from
+   * the inventory, which take the quotation's price, else the inventory's.
+   */
+  const price = <T extends LoadingItem>(items: T[], q: PriceBook | null, only?: Set<number>, stock?: Set<number>): T[] => {
+    const ruled = applyClientPrices(items, q ?? new Map(), stock);
     return ruled.map((r, k) => ((only ? only.has(k) : followsRule(items[k])) ? { ...items[k], price: r.price, price_from: r.price_from, price_ref: r.price_ref } : items[k]));
   };
 
@@ -281,13 +343,6 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       next.amount = undefined;
     }
     return next;
-  };
-
-  /** Party -> quotation -> China price; manually typed/picked inventory items without a prior price take the inventory RMB price. */
-  const priceWithStockFallback = <T extends LoadingItem>(list: T[], d: PartyDefaults | null, q: PriceBook | null, only: Set<number>, stockRows: Set<number>): T[] => {
-    const priced = price(list, d, q, only);
-    if (!stockRows.size) return priced;
-    return priced.map((it, k) => (stockRows.has(k) && it.price == null && it.china_price != null ? { ...it, price: it.china_price, price_from: "china", price_ref: undefined } : it));
   };
 
   // The party's earlier loadings, asked once per party name.
@@ -348,18 +403,16 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
     };
   }, [histCustomer, histParty, histExtraKey, id, histBefore, histDate]);
 
-  const autoQuoteBook = useMemo<PriceBook | null>(() => {
-    if (!priceHistory?.quotes.size) return null;
-    const m: PriceBook = new Map();
-    for (const [k, v] of priceHistory.quotes) m.set(k, { price: v.price, ref: v.ref });
-    return m;
-  }, [priceHistory]);
-
-  /** A new loading's sheets: the party's last loading's (as the user copies the last file), else the template. */
-  const sheetsFrom = (d: PartyDefaults | null, next: Doc): Workbook => {
+  /**
+   * A new loading's sheets: the party's last loading's (as the user copies the last file), else the
+   * template. This loading's fixed USD Amount (the China file's 总货值) stays, unless `keepUsd` is false.
+   */
+  const sheetsFrom = (d: PartyDefaults | null, next: Doc, keepUsd = true): Workbook => {
     const r = rateOf(next.sheets);
     const base = { ...stripKeys(next), usd_rate: typeof r === "number" ? r : next.usd_rate, invoice_no: invoiceNoFor(next.loading_no, next.loading_date), bl_no: "", invoice_date: null };
-    return d?.last ? nextInvoiceSheets(d.last.sheets ?? buildInvoiceSheets(d.last), base, d.last.containers.length) : buildInvoiceSheets(base);
+    const built = d?.last ? nextInvoiceSheets(d.last.sheets ?? buildInvoiceSheets(d.last), base, d.last.containers.length) : buildInvoiceSheets(base);
+    const usd = keepUsd ? fixedUsdAmount(next.sheets) : null;
+    return usd != null ? withGoodsValue(built, usd) : built;
   };
 
   /** Another party picked: on a new loading its last loading's sheets and details; its prices. */
@@ -377,25 +430,46 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
         next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items: next.items, sheets: next.sheets };
         next.sheets = sheetsFrom(d, next);
       }
-      return { ...next, items: price(next.items, d, quote?.book ?? autoQuoteBook) };
+      return { ...next, items: price(next.items, quote?.book ?? null) };
     });
-    if (d?.last) toast.success(`Sheets, details and prices from ${d.last.title || loadingCode(d.last)}${d.chinaPrice ? " (this party is billed at the China price)" : ""}.`);
+    // Prices stay the uploaded file's (the user, 2026-12-08); the last loading's show under Prev. Loading.
+    if (d?.last) toast.success(`Sheets and details from ${d.last.title || loadingCode(d.last)}. Its prices show under Prev. Loading.`);
     else toast.message("New party: no earlier loading to copy.");
   };
 
-  /** The China team's loading file: containers, items with their China prices, the client's details. */
-  const onChinaFile = async (file: File) => {
+  /**
+   * The China team's loading file: containers, items with their China prices, the client's details.
+   * Excel, .ods, CSV, a PDF or a photo / screenshot of the list (read into a workbook first).
+   */
+  const onChinaFiles = async (files: File[]): Promise<boolean> => {
     setBusy("file");
     try {
-      const { default: ExcelJS } = await import("exceljs");
-      const wb = await loadXlsx(ExcelJS, await file.arrayBuffer());
-      const { readInvoiceWorkbookSheets, readLoadingWorkbook } = await import("@/lib/loading/read-workbook");
-      const sheet = readLoadingWorkbook(wb);
-      const rawFileSheets = readInvoiceWorkbookSheets(wb);
-      const fileSheets = rawFileSheets?.sheets.some((s) => s.name === ACT) ? rawFileSheets : null;
-      if (!sheet) {
-        toast.error("No item table found in this file (ITEMS and QTY headings).");
-        return;
+      const [{ readLoadingFiles }, { readInvoiceWorkbookSheets, readLoadingWorkbook }, { mergeLoadingSheets }] = await Promise.all([
+        import("@/lib/loading/read-file"),
+        import("@/lib/loading/read-workbook"),
+        import("@/lib/loading/merge-sheets"),
+      ]);
+      // Several files at once (the user, 2026-12-07): pictures / PDFs are pages of one list, other
+      // files add their containers; the first file with them gives the name and client details.
+      const { reads, failed } = await readLoadingFiles(files, "loading");
+      const found = reads.map((r) => ({ r, sheet: readLoadingWorkbook(r.wb) }));
+      const withTable = found.flatMap((x) => (x.sheet ? [{ r: x.r, sheet: x.sheet }] : []));
+      const noTable = found.filter((x) => !x.sheet).map((x) => ({ name: x.r.label, why: "no item table found (ITEMS and QTY headings)" }));
+      if (!withTable.length) {
+        const scanned = reads.some((r) => r.how !== "file");
+        const what = reads.length > 1 || files.length > 1 ? "these files" : "this file";
+        toast.error(`No item table ${scanned ? "could be read from" : "found in"} ${what} (ITEMS and QTY headings).${scanned ? " Try a clearer photo or the Excel file." : ""}`);
+        leftOutNote(failed);
+        return false;
+      }
+      const { sheet, skipped } = mergeLoadingSheets(withTable.map((x) => x.sheet));
+      let fileSheets: ReturnType<typeof readInvoiceWorkbookSheets> = null;
+      for (const x of withTable) {
+        const raw = readInvoiceWorkbookSheets(x.r.wb);
+        if (raw?.sheets.some((s) => s.name === ACT)) {
+          fileSheets = raw;
+          break;
+        }
       }
       const upperConsignee = sheetConsigneeText(doc.sheets, doc.consignee);
       const fileConsignee = fileSheets ? sheetConsigneeText(fileSheets, "") : "";
@@ -439,27 +513,21 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       ]);
       partyRef.current = party.trim().toLowerCase();
       setDefaults(d);
-      let fileQuoteBook = quote?.book ?? autoQuoteBook;
-      if (histRes?.ok) {
-        const quotes = new Map(histRes.data.quotes);
-        const loadings = new Map(histRes.data.loadings);
-        setPriceHistory({ quotes, loadings });
-        if (!quote?.book && quotes.size) {
-          const m: PriceBook = new Map();
-          for (const [k, v] of quotes) m.set(k, { price: v.price, ref: v.ref });
-          fileQuoteBook = m;
-        }
-      }
+      // The saved quotations and loadings show beside Sheet1 (Prev. Quote / Prev. Loading); they never set a price.
+      if (histRes?.ok) setPriceHistory({ quotes: new Map(histRes.data.quotes), loadings: new Map(histRes.data.loadings) });
       const read: LoadingItem[] = lengthsFor(
-        sheet.items.map((i) => ({ ...i, china_price: sheet.china ? i.price : (i.china_price ?? null), price: sheet.china ? null : i.price, price_from: sheet.china ? undefined : "file" })),
+        // Each line as its own file has it: China prices from a China file, the client's from a client file.
+        sheet.items.map(({ china, ...i }) => ({ ...i, china_price: china ? i.price : (i.china_price ?? null), price: china ? null : i.price, price_from: china ? undefined : "file" })),
         d?.last?.items ?? null,
       );
-      const items = withKeys(sheet.china ? price(read, d, fileQuoteBook) : read);
+      // China-file lines take the file's own price (else a quotation uploaded here, else red); a
+      // client file's own prices stay ("file").
+      const items = withKeys(price(read, quote?.book ?? null));
       const containers = sheet.containers.length ? sheet.containers : doc.containers;
       const custText = matchedCust ? customerConsigneeText(matchedCust) : "";
       const finalConsignee = d?.last?.consignee?.trim() || custText || fileConsignee || upperConsignee;
-      // Sheet2 (Sheet1 in INR): its rate, else today's live RMB -> INR rate.
-      const inr = inrRateOf(doc.sheets) ?? (await fetchLiveRate("CNY", "INR").then((fx) => fx.rate).catch(() => null));
+      // Sheet2 (Sheet1 in INR) only when it is ticked: it comes back, at its rate, after the file's sheets.
+      const inr = inrRateOf(doc.sheets);
       commit((cur) => {
         const curUpper = sheetConsigneeText(cur.sheets, cur.consignee) || upperConsignee;
         const resolvedConsignee = d?.last?.consignee?.trim() || custText || fileConsignee || curUpper;
@@ -474,7 +542,13 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
           items,
           customer_name: matchedCust?.name || fileCustName || (!fileParty && !fileConsignee ? cur.customer_name : "") || resolvedConsignee.split(/\r?\n/)[0] || party || "",
           consignee: resolvedConsignee,
+          // Sheet1's right side as the uploaded file has it: the client's lines, the shipping line,
+          // B/L number and container type (the user, 2026-12-07).
+          client_info: sheet.clientInfo.join("\n").slice(0, 2000),
+          client_info_2: sheet.clientInfo2.join("\n").slice(0, 2000),
+          shipping_line: sheet.shippingLine.slice(0, 200),
           container_type: sheet.containerType || cur.container_type,
+          bl_no: sheet.blNo ? sheet.blNo.slice(0, 200) : cur.bl_no,
         };
         if (fileSheets) {
           next.sheets = withoutRateCell(fileSheets, next.usd_rate ?? doc.usd_rate);
@@ -483,52 +557,119 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
         } else if (!id) {
           if (d?.last) next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items, sheets: next.sheets };
           if (!next.consignee.trim() && resolvedConsignee) next.consignee = resolvedConsignee;
-          next.sheets = sheetsFrom(d, next);
+          next.sheets = sheetsFrom(d, next, false);
           if (next.consignee.trim()) next.sheets = applyConsigneeToSheets(next.sheets, next.consignee, true);
         } else {
           next.sheets = syncSheetLines(withContainers(next.sheets, next), next);
           if (resolvedConsignee) next.sheets = applyConsigneeToSheets(next.sheets, resolvedConsignee, true);
         }
+        // The file's 总货值 is the USD Amount at the bottom, fixed (the user, 2026-12-08).
+        if (sheet.goodsUsd != null) next.sheets = withGoodsValue(next.sheets, sheet.goodsUsd);
         if (sheet.blNo && !cellValue(next.sheets, ACT, "D9")) next.sheets = setCell(next.sheets, ACT, "D9", { v: sheet.blNo });
         next.sheets = syncInrSheet(next.sheets, next, inr);
         return next;
       });
       setTab(sheet1Tab);
       const red = items.filter(needsPrice).length;
+      const missing = items.filter(notInStock).length;
       const who = party || (matchedCust ? matchedCust.name : "") || (finalConsignee ? finalConsignee.split(/\r?\n/)[0] : "");
-      toast.success(`${items.length} lines in ${containers.length} container${containers.length === 1 ? "" : "s"} read${who ? ` for ${who}` : ""}.${red ? ` ${red} without a price (red).` : ""}`);
+      const fileCount = withTable.reduce((n, x) => n + x.r.names.length, 0) - skipped.reduce((n, k) => n + withTable[k].r.names.length, 0);
+      // The USD Amount: the file's 总货值, or why it isn't (a red flag rather than a guess).
+      const goodsSheets = fileSheets ?? (!id ? (d?.last?.sheets ?? null) : doc.sheets);
+      const goods = sheet.goodsUsd;
+      const usdNote =
+        goods != null
+          ? goodsSheets && !takesGoodsValue(goodsSheets)
+            ? `总货值 $${fmtMoney(goods)} is not put in USD Amount: this party's ACT INV is in USD.`
+            : `USD Amount: ${Math.round(goods)} ONLY. (the file's 总货值), fixed.${withTable.some((x) => x.sheet.goodsCount > 1) ? " The file has more than one 总货值 figure: the lowest one is used, check it." : ""}`
+          : withTable.some((x) => x.sheet.goodsUsd != null)
+            ? "One of the files has no 总货值 figure, so USD Amount is still worked out from the total."
+            : "No 总货值 figure in the file, so USD Amount is still worked out from the total.";
+      const description = [usdNote, scanCheck(withTable.map((x) => x.r))].filter(Boolean).join(" ");
+      toast.success(`${items.length} lines in ${containers.length} container${containers.length === 1 ? "" : "s"} read${fileCount > 1 ? ` from ${fileCount} files` : ""}${who ? ` for ${who}` : ""}.${red ? ` ${red} without a price (red).` : ""}${missing ? ` ${missing} not in the inventory (red).` : ""}`, { description });
+      leftOutNote([...failed, ...noTable, ...skipped.map((k) => ({ name: withTable[k].r.label, why: "the same as another file" }))]);
       if (!party && !finalConsignee) toast.message("Type the party / consignee at the top to fill invoice details.");
+      return true;
     } catch (e) {
       console.error(e);
-      toast.error("This Excel file could not be read.");
+      toast.error(fileError(e, files.length > 1 ? "These loading files could not be read." : "This loading file could not be read."));
+      return false;
     } finally {
       setBusy(null);
-      if (fileRef.current) fileRef.current.value = "";
     }
   };
 
-  /** A quotation: its lines (when the loading has none yet) and its prices for items the party never had. */
-  const onQuotation = async (pick: QuotationPick) => {
+  /**
+   * The quotation sent to the client, as its file (prices rounded by hand and all): its lines when
+   * the loading has none yet, and its prices for items the party never had (the price rule).
+   * Excel, .ods, CSV, a PDF or a photo / screenshot of it.
+   */
+  const onQuotationFiles = async (files: File[]): Promise<boolean> => {
     setBusy("quote");
-    const res = await quotationForLoading(pick.id);
-    const d = defaults ?? (await defaultsFor(doc.party, id, doc.loading_no));
-    setBusy(null);
-    if (!res.ok) {
-      toast.error(res.error);
-      return;
+    try {
+      const [{ readLoadingFiles }, { sheetRows }, { readQuotationSheets }] = await Promise.all([import("@/lib/loading/read-file"), import("@/lib/loading/read-workbook"), import("@/lib/loading/quotation-file")]);
+      // Several files at once: pictures / PDFs are pages of one quotation; every file's lines count.
+      const { reads, failed } = await readLoadingFiles(files, "quotation");
+      const q = readQuotationSheets(reads.flatMap((r) => r.wb.worksheets.filter((ws) => ws.state !== "hidden" && ws.state !== "veryHidden").map((ws) => ({ name: ws.name, rows: sheetRows(ws) }))));
+      if (!q) {
+        const scanned = reads.some((r) => r.how !== "file");
+        const what = reads.length > 1 || files.length > 1 ? "these files" : "this file";
+        toast.error(`No quotation table ${scanned ? "could be read from" : "found in"} ${what} (an Items heading and a price heading such as RMB/PCS).${scanned ? " Try a clearer photo or the Excel file." : ""}`);
+        leftOutNote(failed);
+        return false;
+      }
+      if (q.chinaOnly) toast.message("This file has only the China price sheet: its lines come in, but no customer prices.");
+      const d = defaults ?? (await defaultsFor(doc.party, id, doc.loading_no));
+      setDefaults(d);
+      // Its name: the quote no. on it, else the Excel file's name; a photo without a no. is "Uploaded".
+      const name = q.quoteNo || (reads[0].how === "file" ? reads[0].label.replace(/\.[^.]+$/, "") : "");
+      const ref = name || "Uploaded";
+      const book = priceBook([{ ref, items: q.lines }]);
+      // Added to the quotations uploaded before, never in their place (the user, 2026-12-08: image 1,
+      // then image 2, both count; image 2 used to drop image 1's prices from Sheet1 and Prev. Quote).
+      // An item in both takes the newest upload's price. Sheet1's lines stay as they are.
+      const earlier = quote?.book.size ? quote.book : null;
+      const all: PriceBook = new Map([...(earlier ?? []), ...book]);
+      setQuote({ ref, book: all });
+      const fresh = !doc.items.some((i) => !isBlankItem(i));
+      // The loading's lines the quotation has a price for: those show it under Prev. Quote.
+      const filled = doc.items.filter((i) => !isBlankItem(i) && i.description.trim());
+      const inBook = (b: PriceBook) => filled.filter((i) => b.has(itemKey(i.description, i.length)) || b.has(itemKey(i.description))).length;
+      const quoted = inBook(book);
+      const quotedAll = earlier ? inBook(all) : quoted;
+      commit((cur) => {
+        // Lines that come from the quotation keep its prices ("file"); without one, the rule.
+        const items = fresh
+          ? withKeys(
+              q.lines.map<LoadingItem>((l) => ({
+                description: l.description,
+                weight_kg: l.weight_kg,
+                qty: l.qty ?? 0,
+                length: clientLength(l.length),
+                actual_weight: l.actual_weight,
+                container: 0,
+                china_price: l.china_price,
+                ...(l.price != null && l.price > 0 ? { price: l.price, price_from: "file" as const, price_ref: ref } : { price: null }),
+              })),
+            )
+          : cur.items;
+        return { ...cur, items: price(items, all) };
+      });
+      setTab(sheet1Tab);
+      const what = name ? `Quotation ${name}` : "The quotation";
+      const together = earlier ? ` With the earlier quotation, ${quotedAll} of ${filled.length} lines have a price under Prev. Quote.` : "";
+      if (fresh) toast.success(`${q.lines.length} lines from ${name || "the quotation"}, at its prices.`, { description: scanCheck(reads) });
+      else if (!quoted) toast.warning(`${what} (${q.lines.length} items) has none of this loading's ${filled.length} items.${earlier ? together : " Prev. Quote stays empty."}`, { description: scanCheck(reads) });
+      else toast.success(`${what}${earlier ? " added" : ""}: ${quoted} of ${filled.length} lines are in it. Its prices show under Prev. Quote; Sheet1 keeps the China file's prices, and only lines the file gives no price take the quotation's.${together}`, { description: scanCheck(reads) });
+      leftOutNote(failed);
+      return true;
+    } catch (e) {
+      console.error(e);
+      toast.error(fileError(e, files.length > 1 ? "These quotation files could not be read." : "This quotation file could not be read."));
+      return false;
+    } finally {
+      setBusy(null);
     }
-    setDefaults(d);
-    const book = priceBook([{ ref: res.data.quoteNo, items: res.data.lines.map((l) => ({ description: l.description, length: l.length, price: l.price })) }]);
-    setQuote({ ref: res.data.quoteNo, book });
-    const fresh = !doc.items.some((i) => !isBlankItem(i));
-    commit((cur) => {
-      const items = fresh
-        ? withKeys(res.data.lines.map<LoadingItem>((l) => ({ description: l.description, weight_kg: l.weight_kg, price: null, qty: l.qty, length: clientLength(l.length), actual_weight: l.actual_weight, container: 0, china_price: l.china_price })))
-        : cur.items;
-      return { ...cur, quotation_id: res.data.id, items: price(items, d, book) };
-    });
-    setTab(sheet1Tab);
-    toast.success(fresh ? `${res.data.lines.length} lines from ${res.data.quoteNo}.` : `${res.data.quoteNo}: its prices are used for items the party never had.`);
   };
 
   // ---- Sheet1: typing in a cell changes the line, the container or the client behind it
@@ -679,7 +820,7 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       }
       // A line typed without a price takes the party's price (or inventory price for manual matches); a line emptied is removed.
       const ruleAt = new Set(items.flatMap((it, k) => (touched.has(it.key) && it.description.trim() && it.price == null && it.price_from !== "typed" ? [k] : [])));
-      const priced = ruleAt.size ? priceWithStockFallback(items, defaults, quote?.book ?? autoQuoteBook, ruleAt, stockRows) : items;
+      const priced = ruleAt.size ? price(items, quote?.book ?? null, ruleAt, stockRows) : items;
       next.items = priced.filter((it) => !(touched.has(it.key) && isBlankItem(it)));
       if (containers !== cur.containers || next.container_type !== cur.container_type) next.sheets = withContainers(next.sheets, { containers, container_type: next.container_type });
       next.containers = containers;
@@ -704,7 +845,7 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
         items.push(withStockFields({ ...blankItem(bind.ci), description: item.description }, item));
       }
       const idxSet = new Set([idx]);
-      return { ...cur, items: priceWithStockFallback(items, defaults, quote?.book ?? autoQuoteBook, idxSet, idxSet) };
+      return { ...cur, items: price(items, quote?.book ?? null, idxSet, idxSet) };
     });
   };
 
@@ -754,7 +895,8 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       if (!it) return null;
       if (bind.f === "price" || bind.f === "description") {
         const from = priceFromText(it);
-        return [from, it.china_price != null ? `China ${fmtNumber(it.china_price, 0, 4)}` : ""].filter(Boolean).join(" · ") || null;
+        const missing = bind.f === "description" && notInStock(it) ? "Not in the inventory" : "";
+        return [missing, from, it.china_price != null ? `China ${fmtNumber(it.china_price, 0, 4)}` : ""].filter(Boolean).join(" · ") || null;
       }
     }
     if (bind?.k === "date") return "Date, container no. and mark: 2026-11-19 TGBU3536857 CA(TAPAN)";
@@ -764,7 +906,9 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
     const bind = sheet1.binds.get(a);
     if (bind?.k !== "item" || (bind.f !== "price" && bind.f !== "description")) return false;
     const it = itemByKey.get(bind.key);
-    return it ? needsPrice(it) : false;
+    if (!it) return false;
+    // The name is red too when the item is not in the inventory (from a file as when typed).
+    return bind.f === "description" ? needsPrice(it) || notInStock(it) : needsPrice(it);
   };
 
   // ---- tabs: + adds a blank sheet (like Excel); added sheets can be renamed and deleted
@@ -855,26 +999,9 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
   };
 
 
-  const total = read?.grand_total ?? 0;
-  const currency = read?.currency ?? doc.currency;
-  const tabsBar = (
-    <ExcelTabs
-      names={tabNames}
-      active={activeTab}
-      onSelect={setTab}
-      onAdd={addSheet}
-      onRename={renameTab}
-      onDelete={deleteTab}
-      right={
-        <span>
-          Total CNF{" "}
-          <b className="text-[#185c37]">
-            {currency} {fmtMoney(total)}
-          </b>
-        </span>
-      }
-    />
-  );
+  // The right side shows Average / Count / Sum of the selected cells, as Excel's status bar
+  // (the user, 2026-12-08: in place of "Total CNF").
+  const tabsBar = (status: ReactNode) => <ExcelTabs names={tabNames} active={activeTab} onSelect={setTab} onAdd={addSheet} onRename={renameTab} onDelete={deleteTab} right={status} />;
   // While data loads or saves, the whole screen waits (the live rate only spins its button).
   const loader: [string, string?] | null = reloading
     ? ["Saving", "Bringing back the saved loading…"]
@@ -887,7 +1014,7 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
           : busy === "import"
             ? ["Importing", "Your old loadings from Client Loading Details…"]
             : busy === "file"
-            ? ["Reading the file", "The China team's loading file…"]
+            ? ["Reading the file", "The loading file: containers, items and prices…"]
             : busy === "xlsx"
               ? ["Preparing Excel", "Performa, ACT INV, INVOICE, Packing List, C.O and Sheet1…"]
               : null;
@@ -909,15 +1036,27 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       setBusy(null);
     }
   };
-  /** Sheet2 = Sheet1 in INR at this RMB -> INR rate (made after Sheet1 the first time). */
+  /**
+   * Sheet2 = Sheet1 in INR, its tab named after the customer (else the party). Typing the RMB -> INR
+   * rate or taking today's live rate in the ribbon makes it at once and opens it (the user,
+   * 2026-12-08: "when I click it makes it with the customer name"); its box removes it again (the
+   * rate stays in `inrDraft`) or brings it back.
+   */
+  const inrSheet = inrSheetOf(doc.sheets);
+  const addInrSheet = (rate: number) => {
+    const after = syncInrSheet(doc.sheets, doc, rate);
+    const made = inrSheetOf(after);
+    commit((d) => ({ ...d, sheets: syncInrSheet(d.sheets, d, rate) }));
+    if (made) setTab(sheet1Tab + 1 + after.sheets.filter((s) => !FILE_SHEETS.includes(s.name)).indexOf(made));
+    const name = made?.name ?? inrSheetName(doc);
+    const unnamed = !doc.customer_name.trim() && !doc.party.trim();
+    toast.success(`"${name}": Sheet1's prices in INR at ₹${rate} a yuan.`, unnamed ? { description: "Its tab takes the customer's name once you type the consignee." } : undefined);
+  };
   const setInrRate = (rate: number) => {
     if (!(rate > 0)) return toast.error("Type the RMB → INR rate (for example 11.85).");
-    const first = !inrSheetOf(doc.sheets);
-    commit((d) => ({ ...d, sheets: syncInrSheet(d.sheets, d, rate) }));
-    if (first) {
-      setTab(sheet1Tab + 1);
-      toast.success(`Sheet2: Sheet1's prices in INR at ₹${rate} a yuan.`);
-    }
+    setInrDraft(rate);
+    if (inrSheet) commit((d) => ({ ...d, sheets: syncInrSheet(d.sheets, d, rate) }));
+    else addInrSheet(rate);
   };
   const liveInr = async () => {
     setBusy("inr");
@@ -928,6 +1067,28 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
     } finally {
       setBusy(null);
     }
+  };
+  const toggleInrSheet = async (on: boolean) => {
+    if (!on) {
+      if (!inrSheet) return;
+      // Its tab goes: a tab after it moves one to the left.
+      const at = sheet1Tab + 1 + addedSheets.indexOf(inrSheet);
+      commit((d) => ({ ...d, sheets: withoutInrSheet(d.sheets) }));
+      setTab((t) => (t === at ? sheet1Tab : t > at ? t - 1 : t));
+      return;
+    }
+    if (inrSheet) return;
+    let rate = inrDraft;
+    if (rate == null) {
+      setBusy("inr");
+      rate = await fetchLiveRate("CNY", "INR")
+        .then((fx) => fx.rate)
+        .catch(() => null);
+      setBusy(null);
+      if (rate == null) return toast.error("No live INR rate right now: type it in the RMB → INR box.");
+      setInrDraft(rate);
+    }
+    addInrSheet(rate);
   };
   // Consignee / Invoice no. at the right end of the ribbon: ACT INV A8 / D8, which the other sheets follow.
   const consigneeNow = String(value(ACT, "A8") ?? "");
@@ -990,13 +1151,14 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
       onUsdRate={setUsdRate}
       onLiveUsd={liveUsd}
       liveUsdBusy={busy === "rate"}
-      inrRate={inrRateOf(doc.sheets)}
+      inrRate={inrRateOf(doc.sheets) ?? inrDraft}
       onInrRate={setInrRate}
       onLiveInr={liveInr}
       liveInrBusy={busy === "inr"}
-    >
-      <QuotationPicker compact onPick={onQuotation} disabled={busy === "quote"} />
-    </LoadingRibbonFields>
+      inrSheet={inrSheet ? inrSheet.name : null}
+      onInrSheet={toggleInrSheet}
+      inrSheetFor={inrSheetName(doc)}
+    />
   );
   const invoiceSheet = onSheet1 ? null : (doc.sheets.sheets.find((sh) => sh.name === tabNames[activeTab]) ?? null);
 
@@ -1020,33 +1182,31 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
                 className="w-44 rounded-md border border-brand-400 bg-white px-2 py-0.5 text-xl font-semibold uppercase outline-none ring-2 ring-brand-100"
               />
             ) : (
-              <button type="button" onClick={() => setNaming(loadingCode(doc))} title="Click to rename: FPP300, or another series" className="-mx-1 rounded-md px-1 hover:bg-slate-100">
+              // Renamed on a double-click (the user, 2026-12-08); a single click does nothing.
+              <button
+                type="button"
+                onDoubleClick={() => setNaming(loadingCode(doc))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === "F2") {
+                    e.preventDefault();
+                    setNaming(loadingCode(doc));
+                  }
+                }}
+                title="Double-click to rename: FPP300, or another series"
+                className="-mx-1 select-none rounded-md px-1 hover:bg-slate-100"
+              >
                 {loadingCode(doc)}
               </button>
             )}
             {doc.party ? <span className="truncate text-base font-normal text-slate-500">· {doc.party}</span> : null}
-            {doc.party && (id ? (shipmentOrdinal(doc.title) ?? stats?.partyNo) : defaults?.partyNextNo) ? (
-              <Badge tone="brand" title="Party shipment counter">
-                {doc.party} #{id ? (shipmentOrdinal(doc.title) ?? stats?.partyNo) : defaults?.partyNextNo}
-              </Badge>
-            ) : null}
-            <Badge tone="slate" title="Total loading number and container count">
-              Total #{doc.loading_no}
-              {stats ? ` · ${(id ? stats.totalContainers : stats.totalContainers + doc.containers.length)} cont.` : ""}
-            </Badge>
           </h1>
         </div>
-        <input
-          ref={fileRef}
-          type="file"
-          accept=".xlsx,.xlsm,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12,application/vnd.ms-excel"
-          className="hidden"
-          onChange={(e) => e.target.files?.[0] && onChinaFile(e.target.files[0])}
-        />
-        <Button variant="outline" onClick={() => fileRef.current?.click()} loading={busy === "file"} data-shortcut="c" aria-keyshortcuts="C" title="Read the China team's loading file (.xlsx / .xls) (C)">
+        <Button variant="outline" onClick={() => setChinaOpen(true)} loading={busy === "file"} data-shortcut="l" aria-keyshortcuts="L" title="Read the China team's loading file (Excel, .ods, CSV, PDF or a photo / screenshot): drop it in the window, choose it or paste a screenshot">
           <Upload /> China loading file
         </Button>
-        <Button variant="outline" onClick={addContainer} data-shortcut="a" aria-keyshortcuts="A" title="Add a container: a new block (date line, items, totals) at the end of Sheet1 (A)">
+        <ChinaFileDialog open={chinaOpen} onClose={() => setChinaOpen(false)} onFiles={onChinaFiles} />
+        <AddQuotationButton onFiles={onQuotationFiles} busy={busy === "quote"} />
+        <Button variant="outline" onClick={addContainer} data-shortcut="c" aria-keyshortcuts="C" title="Add a container: a new block (date line, items, totals) at the end of Sheet1">
           <Container /> Add container
         </Button>
         <Button variant="excel" onClick={download} loading={busy === "xlsx"} data-shortcut="e" aria-keyshortcuts="E" title="Performa, ACT INV, INVOICE, Packing List, C.O and Sheet1 in one file">
@@ -1103,6 +1263,7 @@ export function LoadingEditor({ id, initial, parties, stats }: Props) {
             mark={sheet1Mark}
             info={sheet1Info}
             refCols={sheet1RefCols}
+            onMoveRefCol={moveRefCol}
             onUndo={undo}
             onRedo={redo}
             canUndo={history.past.length > 0}
