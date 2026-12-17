@@ -1,7 +1,7 @@
 import type { PickerItem } from "@/lib/inventory/types";
 import { parseNpsValue } from "@/lib/pipe/sizes";
 import { itemNps } from "./ai-prompt";
-import { normalizeName, orderText, pipeSize } from "./match";
+import { normalizeName, orderText, pipeSize, seamlessDiffers, seamlessOf, seamlessWords } from "./match";
 
 /** What a line asks for, as the AI read it. */
 /** A line as the checks read it; `note` is the customer's own note ("B CLASS" from a heading). */
@@ -66,8 +66,8 @@ function onlyASize(source: string) {
 
 /**
  * Why an inventory item is not what a line asks for, from what both say outright: the nominal size,
- * the wall, the kind, a flange's class, type and facing, stainless steel, a reducer's type and a
- * length in mm. Null when nothing disagrees (what neither says is left to the AI).
+ * the wall, the kind, a flange's class, type and facing, stainless steel, seamless, a reducer's type
+ * and a length in mm. Null when nothing disagrees (what neither says is left to the AI).
  */
 export function conflict(asked: Asked, item: PickerItem): string | null {
   const name = item.description;
@@ -116,6 +116,11 @@ export function conflict(asked: Asked, item: PickerItem): string | null {
   }
 
   if (STAINLESS.test(asked.source.toUpperCase()) && !STAINLESS.test(`${name} ${note}`.toUpperCase())) return "the file asks for stainless steel, the item doesn't say so";
+
+  // "2"XSCH40（SMLS）" is not the plain 2"XSCH40 (the user, 2026-12-12), and "NOT SEAMLESS" not a SMLS one.
+  const seamlessWanted = seamlessOf(`${asked.source} ${asked.note ?? ""}`);
+  const seamlessHas = seamlessOf(`${name} ${note}`);
+  if (seamlessDiffers(seamlessWanted, seamlessHas)) return `the file asks for ${seamlessWords(seamlessWanted)}, the item is ${seamlessWords(seamlessHas)}`;
 
   const centricWanted = centricOf(`${asked.source} ${asked.length ?? ""}`);
   const centricHas = centricOf(note);

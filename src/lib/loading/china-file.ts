@@ -1,6 +1,6 @@
 import { itemMoreCols, joinCells } from "../import/item-cells";
 import { codeInTitle, parseLoadingCode } from "./code";
-import { clientLength } from "./prices";
+import { clientLength, keptLength } from "./prices";
 import type { LoadingContainer, LoadingItem } from "./types";
 
 export type Cell = string | number | boolean | Date | null | undefined;
@@ -193,7 +193,7 @@ export function readLoadingSheet(rows: Cell[][]): LoadingSheet {
         weight_kg: weight,
         price,
         qty,
-        length: china ? clientLength(sheetLength) : sheetLength,
+        length: china ? clientLength(sheetLength) : keptLength(sheetLength),
         sheetLength,
         actual_weight: awCol != null ? text(cell(r, awCol)) : "",
         container: ci,

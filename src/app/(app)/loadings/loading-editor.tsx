@@ -19,7 +19,7 @@ import { ACT, buildInvoiceSheets, fixedUsdAmount, growTableSheet, lockedArea, ne
 import type { LoadingFileRead } from "@/lib/loading/read-file";
 import { checkNote } from "@/lib/loading/scan-check";
 import { inrRateOf, inrSheetName, inrSheetOf, syncInrSheet, withoutInrSheet } from "@/lib/loading/sheet2";
-import { applyClientPrices, clientLength, itemKey, keepsChinaLengths, priceBook, type PriceBook } from "@/lib/loading/prices";
+import { applyClientPrices, clientLength, itemKey, keepsChinaLengths, keptLength, priceBook, type PriceBook } from "@/lib/loading/prices";
 import { buildSheet1, SHEET1_FIELDS, type ItemField } from "@/lib/loading/sheet1";
 import { isBlankItem, needsPrice, priceFromText, type KeyedItem } from "@/lib/loading/sheet-lines";
 import { fillThickness, findStockItem } from "@/lib/loading/thickness";
@@ -333,7 +333,7 @@ export function LoadingEditor({ id, initial, parties }: Props) {
       china_price: match.unit_price == null ? null : Number(match.unit_price),
     };
     if (!skip?.has("weight_kg")) next.weight_kg = match.weight_kg == null ? null : Number(match.weight_kg);
-    if (!skip?.has("length")) next.length = keepLen ? rawLen : clientLength(rawLen);
+    if (!skip?.has("length")) next.length = keepLen ? keptLength(rawLen) : clientLength(rawLen);
     if (!skip?.has("actual_weight")) next.actual_weight = match.actual_weight?.trim() ?? "";
     if (!skip?.has("price")) {
       next.price = null;

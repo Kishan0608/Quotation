@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { billedAtChinaPrice, chargesFrom, nextTitle, ordinal, shipmentOrdinal } from "./defaults";
-import { applyClientPrices, clientLength, itemKey, priceBook } from "./prices";
+import { billedAtChinaPrice, chargesFrom, lengthsFor, nextTitle, ordinal, shipmentOrdinal } from "./defaults";
+import { applyClientPrices, clientLength, itemKey, keepsChinaLengths, keptLength, priceBook } from "./prices";
 import type { LoadingCharge, LoadingItem } from "./types";
 
 const line = (description: string, over: Partial<LoadingItem> = {}): LoadingItem => ({ description, weight_kg: 1, price: null, qty: 10, length: "", actual_weight: "", container: 0, ...over });
@@ -63,6 +63,19 @@ describe("the same item on the China sheet and the client sheet", () => {
     assert.notEqual(itemKey("114XSCH40 (OIL PIPE)"), itemKey("114XSCH40"));
   });
 
+  it("seamless is another item, however it is written (the user, 2026-12-12)", () => {
+    const smls = itemKey('2"XSCH40（SMLS）');
+    assert.notEqual(smls, itemKey('2"XSCH40'));
+    assert.equal(itemKey('2"XSCH40 SMLS'), smls);
+    assert.equal(itemKey('2"XSCH40 SEAMLESS'), smls);
+    assert.equal(itemKey('2"XSCH40（无缝）'), smls);
+    assert.equal(itemKey('2"XSCH40（最薄厚度不低于3.5MM，无缝）'), smls);
+    // FPP224's line: 纯无缝 (pure seamless) between the other words.
+    assert.equal(itemKey('3"XSCH80 1D 180° 纯无缝 20#'), itemKey('3"XSCH80 1D 180° SMLS 20#'));
+    assert.notEqual(itemKey('3"XSCH80 1D 180° 纯无缝 20#'), itemKey('3"XSCH80 1D 180° 20#'));
+    assert.notEqual(itemKey('4"XSCH80(CTW NOT SEAMLESS )'), itemKey('4"XSCH80 SMLS'));
+  });
+
   it("LENGTH for the client: Chinese = ISS, mm length or range = COMMERCIAL, the rest as written", () => {
     assert.equal(clientLength("1750MM"), "COMMERCIAL");
     assert.equal(clientLength(" 440 mm "), "COMMERCIAL");
@@ -80,6 +93,38 @@ describe("the same item on the China sheet and the client sheet", () => {
     assert.equal(clientLength("100-150"), "100-150");
     assert.equal(clientLength("one box"), "one box");
     assert.equal(clientLength(""), "");
+  });
+
+  it("a client who keeps the China lengths: mm stays, 标准 is ISS (the user, 2026-12-12)", () => {
+    assert.equal(keptLength("440MM"), "440MM");
+    assert.equal(keptLength(" 100～150MM "), "100～150MM");
+    assert.equal(keptLength("标准"), "ISS");
+    assert.equal(keptLength("Standard"), "ISS");
+    assert.equal(keptLength("CONCENTRIC"), "CONCENTRIC");
+    assert.equal(keptLength(""), "");
+  });
+
+  it("ISS lines don't stop a party keeping its China lengths; COMMERCIAL lines do", () => {
+    const lens = (...l: string[]) => l.map((length) => ({ length }));
+    // MOTIJI FPP266: 24 mm lengths, 37 标准 -> now 37 ISS: still a keep-the-China-lengths party.
+    assert.equal(keepsChinaLengths(lens("440MM", "300MM", "ISS", "ISS", "ISS")), true);
+    assert.equal(keepsChinaLengths(lens("440MM", "COMMERCIAL", "COMMERCIAL", "ISS")), false);
+    assert.equal(keepsChinaLengths(lens("ISS", "ISS")), false);
+  });
+});
+
+describe("the China file's lengths on a new loading", () => {
+  const items = [
+    { ...line("165X4.75MM"), length: "COMMERCIAL", sheetLength: "440MM" },
+    { ...line("219X5.75MM"), length: "ISS", sheetLength: "标准" },
+  ];
+  it("a party that keeps the China lengths gets 440MM and ISS, never 标准", () => {
+    const last = [line("A", { length: "300MM" }), line("B", { length: "标准" })];
+    assert.deepEqual(lengthsFor(items, last).map((i) => i.length), ["440MM", "ISS"]);
+  });
+  it("every other party: COMMERCIAL and ISS", () => {
+    assert.deepEqual(lengthsFor(items, [line("A", { length: "COMMERCIAL" })]).map((i) => i.length), ["COMMERCIAL", "ISS"]);
+    assert.deepEqual(lengthsFor(items, null).map((i) => i.length), ["COMMERCIAL", "ISS"]);
   });
 });
 

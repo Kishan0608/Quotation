@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PickerItem } from "@/lib/inventory/types";
 import { boxesToCandidates, type Box } from "./layout";
-import { matchCandidates, nominalBore, normalizeName, pipeSize } from "./match";
+import { matchCandidates, nominalBore, normalizeName, pipeSize, seamlessOf } from "./match";
 import { parseLine, parseTable } from "./parse-lines";
 
 const item = (id: string, description: string, note: string, weight_kg: number): PickerItem => ({ id, description, note, weight_kg, unit_price: 1, stock_qty: 0, actual_weight: null });
@@ -195,11 +195,21 @@ describe("a list typed the customer's way: OD x wall without mm, a size in DN un
   });
 
   it("40 / 100 / 200 mm under S.40 are DN: 11/2\", 4\" and 8\" SCH40 elbows (219XSCH40 is 8\" SCH40)", () => {
-    assert.deepEqual(rows.slice(2, 5).map((r) => [r.status, r.matches[0]?.item.id, r.qty]), [
+    // Under a plain "Ellbow S.40" heading they are those items for sure.
+    const plain = matchCandidates(["Ellbow S.40", "40mm 2000", "100mm 1000", "200mm 200"].map(parseLine).filter((c) => c != null), stock);
+    assert.deepEqual(plain.map((r) => [r.status, r.matches[0]?.item.id, r.qty]), [
       ["matched", "s15", 2000],
       ["matched", "s4", 1000],
       ["matched", "s8", 200],
     ]);
+    // The heading says Seamless and these elbows don't (the user, 2026-12-12): the same items are
+    // offered first, but red, with the reason, and SEAMLESS in the line's note.
+    assert.deepEqual(rows.slice(2, 5).map((r) => [r.status, r.matches[0]?.item.id, r.qty, r.note]), [
+      ["check", "s15", 2000, "SEAMLESS"],
+      ["check", "s4", 1000, "SEAMLESS"],
+      ["check", "s8", 200, "SEAMLESS"],
+    ]);
+    assert.match(rows[2].why ?? "", /seamless/i);
   });
 
   it("350 mm = 14\" SCH40, not in stock: red, never the 14\"XSTD (another wall) taken for it", () => {
@@ -219,5 +229,57 @@ describe("a list typed the customer's way: OD x wall without mm, a size in DN un
     const s = pipeSize(normalizeName("219XSCH40"));
     assert.deepEqual([s?.key, s?.wall, s?.family], ['8"', 8.18, "sch"]);
     assert.equal(pipeSize(normalizeName("12XSCH40")), null);
+  });
+});
+
+describe("a list of seamless pipes, \"Copy of ENQUIRY 12-9(1).xlsx\" (the user, 2026-12-12)", () => {
+  // ITEMS | LENGTH | RMB/PCS, every item "…（SMLS）". The inventory has the plain pipes only, so the
+  // file's lines took their names and prices.
+  const stock = [
+    item("p2", '2"XSCH40', "Standard", 0.6),
+    item("p2c", '2"XSCH40 CTW', "Standard", 0.6),
+    item("p219", "219XSCH40", "Standard", 18),
+    item("p12", '12"XSTD', "Standard", 50),
+    item("p4n", '4"XSCH80(CTW NOT SEAMLESS )', "Standard", 5),
+    item("p4", '4"XSCH80', "Standard", 5),
+  ];
+  const table = [
+    ["ITEMS", "LENGTH", "RMB/PCS"],
+    ['2"XSCH40（SMLS）', "标准", "3"],
+    ['219XSCH40（SMLS）', "标准", "79"],
+    ['12"XSTD（SMLS）', "标准", "213"],
+    ['4"XSCH80（SMLS）', "标准", "23.2"],
+  ];
+  const rows = matchCandidates(parseTable(table), stock);
+
+  it("no seamless line is matched to a plain pipe: red, under the file's own name, with the reason", () => {
+    assert.deepEqual(
+      rows.map((r) => [r.text, r.status, r.issues.includes("size")]),
+      [
+        ['2"XSCH40（SMLS）', "check", true],
+        ['219XSCH40（SMLS）', "check", true],
+        ['12"XSTD（SMLS）', "check", true],
+        ['4"XSCH80（SMLS）', "check", true],
+      ],
+    );
+    assert.equal(rows[0].why, 'The file says seamless (SMLS); 2"XSCH40 in the inventory is not marked seamless.');
+    // 4"XSCH80 and 4"XSCH80(CTW NOT SEAMLESS ) are both offered, neither taken.
+    assert.deepEqual(rows[3].matches.slice(0, 2).map((m) => m.item.id).sort(), ["p4", "p4n"]);
+    assert.match(rows[3].why ?? "", /^The file says seamless \(SMLS\); 4"XSCH80/);
+  });
+
+  it("once the inventory has the seamless pipe, the line is that item for sure; a plain line stays the plain pipe", () => {
+    const withSmls = [...stock, item("s2", '2"XSCH40 SMLS', "Standard", 0.6)];
+    const [smls] = matchCandidates(parseTable(table.slice(0, 2)), withSmls);
+    assert.deepEqual([smls.status, smls.matches[0]?.item.id, smls.why], ["matched", "s2", undefined]);
+    const [plain] = matchCandidates(parseTable([table[0], ['2"XSCH40', "标准", "3"]]), withSmls);
+    assert.deepEqual([plain.status, plain.matches[0]?.item.id], ["matched", "p2"]);
+  });
+
+  it("seamless in every spelling: SMLS, SEAMLESS, 无缝 / 纯无缝; SEMI-SMLS; NOT SEAMLESS, ERW", () => {
+    assert.deepEqual(
+      ['2"XSCH40（SMLS）', "8\"XSCH20 SMLS 20#", "3\"XSCH80 1D 180° 纯无缝 20#", "Ellbow Seamless S.40", "WPB SEMI-SMLS", '4"XSCH80(CTW NOT SEAMLESS )', "ERW PIPE", '2"XSCH40'].map(seamlessOf),
+      ["SMLS", "SMLS", "SMLS", "SMLS", "SEMI-SMLS", "NOT", "NOT", null],
+    );
   });
 });

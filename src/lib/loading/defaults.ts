@@ -1,6 +1,6 @@
 import { invoiceNoFor } from "./calc";
 import { DEFAULT_SERIES, loadingCode, titleWithCode } from "./code";
-import { keepsChinaLengths } from "./prices";
+import { keepsChinaLengths, keptLength } from "./prices";
 import { DEFAULT_DESCRIPTION, DEFAULT_FREIGHT_USD, type LoadingCharge, type LoadingContainer, type LoadingDoc, type LoadingItem } from "./types";
 
 export const blankContainer = (date = ""): LoadingContainer => ({ date, number: "", seal: "", label: "", actual_weight: null });
@@ -144,10 +144,10 @@ export function withPartyDetails(doc: LoadingDoc, last: LoadingDoc, partyNextNo?
   };
 }
 
-/** Lengths as this party gets them: COMMERCIAL / ISS, or the China lengths as they are. */
+/** Lengths as this party gets them: COMMERCIAL / ISS, or the China lengths as they are (标准 as ISS). */
 export function lengthsFor(items: (LoadingItem & { sheetLength?: string })[], lastItems: LoadingItem[] | null): LoadingItem[] {
   const keep = lastItems ? keepsChinaLengths(lastItems) : false;
-  return items.map(({ sheetLength, ...i }) => (keep && sheetLength != null ? { ...i, length: sheetLength } : i));
+  return items.map(({ sheetLength, ...i }) => (keep && sheetLength != null ? { ...i, length: keptLength(sheetLength) } : i));
 }
 
 /** The client mark in a loading title: "FPP258 DEEPAK 3TH SHIPMENT" -> "DEEPAK", "FPP289 CA(T) 57TH ..." -> "CAT". */

@@ -3,16 +3,28 @@ import type { LoadingItem } from "./types";
 const CJK = /[　-〿㐀-鿿]/;
 const WIDE: Record<string, string> = { "（": "(", "）": ")", "＂": '"', "″": '"', "”": '"', "“": '"', "’’": '"', "''": '"', "＃": "#", "：": ":", "，": ",", "×": "X", "＊": "*", "*": "X" };
 
+/** Seamless in any spelling, as one word: 纯无缝 (pure seamless) / 无缝 / SEAMLESS = SMLS. */
+const SEAMLESS_WORDS: [RegExp, string][] = [
+  [/半无缝|SEMI\s*-?\s*(?:SMLS|SEAMLESS)/g, " SEMI-SMLS "],
+  [/非无缝|NOT\s*-?\s*(?:SMLS|SEAMLESS)|NON\s*-?\s*(?:SMLS|SEAMLESS)/g, " NOT-SMLS "],
+  [/纯?无缝|SEAMLESS/g, " SMLS "],
+];
+
 /**
- * The same item on two sheets: the name without spaces, Chinese notes ("(最薄厚度不低于9.4MM)",
- * "做标记") or a measured wall in brackets ("(4.8-5.0MM)"), plus CONCENTRIC / ECCENTRIC for
- * reducers (the two kinds have their own prices).
+ * The same item on two sheets: the name without spaces or brackets, Chinese notes ("(最薄厚度不低于
+ * 9.4MM)", "做标记") or a measured wall in brackets ("(4.8-5.0MM)"), plus CONCENTRIC / ECCENTRIC for
+ * reducers (the two kinds have their own prices). Seamless stays in it in every spelling
+ * ("2"XSCH40（SMLS）" = "2"XSCH40 SMLS" = "2"XSCH40 无缝", never the plain 2"XSCH40).
  */
 export function itemKey(description: string, length = ""): string {
   let s = description.toUpperCase();
   for (const [from, to] of Object.entries(WIDE)) s = s.split(from).join(to);
-  s = s.replace(/\(([^()]*)\)/g, (all, inner: string) => (CJK.test(inner) || /^\s*[\d.]+\s*-\s*[\d.,]+\s*MM\s*$/.test(inner) ? "" : all));
-  s = s.replace(new RegExp(CJK.source, "g"), "").replace(/\s+/g, "");
+  for (const [re, to] of SEAMLESS_WORDS) s = s.replace(re, to);
+  // A Chinese note in brackets goes, but seamless said in it stays.
+  s = s.replace(/\(([^()]*)\)/g, (all, inner: string) =>
+    CJK.test(inner) || /^\s*[\d.]+\s*-\s*[\d.,]+\s*MM\s*$/.test(inner) ? (inner.match(/(?:SEMI-|NOT-)?SMLS/)?.[0] ?? "") : all,
+  );
+  s = s.replace(new RegExp(CJK.source, "g"), "").replace(/[\s()]+/g, "");
   const kind = /ECCENTRIC/i.test(length) ? "|ECC" : /CONCENTRIC/i.test(length) ? "|CON" : "";
   return s + kind;
 }
@@ -30,14 +42,26 @@ const CHINESE = /[　-〿㐀-鿿豈-﫿＀-￯]/;
 export function clientLength(chinaLength: string): string {
   const t = chinaLength.trim();
   if (/MM\s*$/i.test(t) && MM_LENGTH.test(t)) return "COMMERCIAL";
-  if (CHINESE.test(t) || /^(?:standard|std)(?:\s+length)?$/i.test(t)) return "ISS";
-  return t;
+  return keptLength(t);
 }
 
-/** A client that got the China lengths as they are last time ("440MM", not COMMERCIAL). */
+/**
+ * The LENGTH for a client who keeps the China lengths (the user's rule, 2026-12-12: no Chinese on
+ * new data): "440MM" stays, but Chinese text (标准 = standard) or "Standard" is ISS.
+ */
+export function keptLength(chinaLength: string): string {
+  const t = chinaLength.trim();
+  if (MM_LENGTH.test(t)) return t; // "100～150MM": the full-width ～ is no Chinese word
+  return CHINESE.test(t) || /^(?:standard|std)(?:\s+length)?$/i.test(t) ? "ISS" : t;
+}
+
+/**
+ * A client that got the China lengths as they are last time ("440MM", not COMMERCIAL). ISS does not
+ * count against it: those clients get ISS for 标准 too now.
+ */
 export const keepsChinaLengths = (lastItems: Pick<LoadingItem, "length">[]) => {
   const mm = lastItems.filter((i) => /^\d+(\.\d+)?\s*MM$/i.test(i.length.trim())).length;
-  const commercial = lastItems.filter((i) => /^(COMMERCIAL|ISS)$/i.test(i.length.trim())).length;
+  const commercial = lastItems.filter((i) => /^COMMERCIAL$/i.test(i.length.trim())).length;
   return mm > commercial;
 };
 

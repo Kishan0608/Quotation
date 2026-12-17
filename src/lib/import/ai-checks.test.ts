@@ -62,6 +62,14 @@ describe("conflict", () => {
     assert.equal(conflict(asked("114X6MM elbow"), item('4"XSCH40 90°')), null);
   });
 
+  it("a seamless line is never a plain pipe, whatever the AI picked (the user, 2026-12-12: ENQUIRY 12-9)", () => {
+    assert.equal(conflict(asked('2"XSCH40（SMLS）', { size_inch: "2" }), item('2"XSCH40', "Standard")), "the file asks for seamless (SMLS), the item is not marked seamless");
+    assert.match(conflict(asked('4"XSCH80（SMLS）', { size_inch: "4" }), item('4"XSCH80(CTW NOT SEAMLESS )', "Standard")) ?? "", /item is not seamless/);
+    assert.match(conflict(asked('40mm', { size_inch: "1 1/2", note: "SEAMLESS" }), item('11/2"XSCH40', "Standard")) ?? "", /seamless/);
+    assert.equal(conflict(asked('2"XSCH40（SMLS）', { size_inch: "2" }), item('2"XSCH40 SMLS', "Standard")), null);
+    assert.equal(conflict(asked('2"XSCH40', { size_inch: "2" }), item('2"XSCH40', "Standard")), null);
+  });
+
   it("finds another kind", () => {
     assert.match(conflict(asked('2" SCH40 equal tee'), item('2"XSCH40')) ?? "", /TEE/);
     assert.match(conflict(asked('2" SCH40 45 deg elbow'), item('2"XSCH40')) ?? "", /45° ELBOW/);

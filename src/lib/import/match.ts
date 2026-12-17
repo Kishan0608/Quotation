@@ -27,18 +27,47 @@ export type ImportRow = {
   length?: string;
   /** The customer's own note ("B CLASS", "galvanised", "with marking"). */
   note?: string;
-  /** The AI reader's reason for its verdict (lines read by the AI only). */
+  /** Why the line is red: the AI reader's reason, or what the rules found (a seamless line, a plain item). */
   why?: string;
 };
+
+/** Seamless or not, as a name or heading says it outright. */
+export type Seamless = "SMLS" | "SEMI-SMLS" | "NOT";
+
+/**
+ * Whether a text says the pipe is seamless: SMLS, SEAMLESS, 无缝 / 纯无缝 (pure seamless); semi-
+ * seamless; or not seamless (NOT SEAMLESS, NON-SMLS, ERW, 非无缝). Null when it doesn't say.
+ */
+export function seamlessOf(text: string): Seamless | null {
+  const t = text.toUpperCase();
+  if (/\bNOT\s*-?\s*(?:SMLS|SEAMLESS)|\bNON\s*-?\s*(?:SMLS|SEAMLESS)|非无缝|\bERW\b/.test(t)) return "NOT";
+  if (/\bSEMI\s*-?\s*(?:SMLS|SEAMLESS)|半无缝/.test(t)) return "SEMI-SMLS";
+  if (/(?<![A-Z])SMLS|SEAMLESS|无缝/.test(t)) return "SMLS";
+  return null;
+}
+
+/**
+ * A seamless (or semi-seamless) line is never an item that doesn't say so, and a "not seamless"
+ * line never a seamless item (the user, 2026-12-12: a file of SMLS pipes took the plain pipes'
+ * names and prices). A line that doesn't say is left as it is.
+ */
+export function seamlessDiffers(line: Seamless | null, item: Seamless | null): boolean {
+  if (line === "SMLS" || line === "SEMI-SMLS") return item !== line;
+  if (line === "NOT") return item === "SMLS" || item === "SEMI-SMLS";
+  return false;
+}
+
+export const seamlessWords = (s: Seamless | null) => (s === "SMLS" ? "seamless (SMLS)" : s === "SEMI-SMLS" ? "semi-seamless" : s === "NOT" ? "not seamless" : "not marked seamless");
 
 /** A note that is really a length (the inventory keeps lengths in its note): "440MM", "6MTRS", "Standard". */
 const isLength = (s: string) => /^(\d+(\.\d+)?\s*(MM|M|MTR|MTRS|METERS?)|STANDARD|STD\.?\s*LENGTH|CONCENTRIC|ECCENTRIC)$/i.test(s.trim());
 
 /**
  * The block a line is under: its kind of fitting and length (TEE, CONCENTRIC ...), and the wall
- * the heading gave for all its lines: a schedule ("Sch40" -> SCH40) or a class ("B class").
+ * the heading gave for all its lines: a schedule ("Sch40" -> SCH40) or a class ("B class"); and
+ * seamless when it says so ("Ellbow Seamless S.40").
  */
-type Section = { kind: string; length: string; schedule?: string; wallClass?: string };
+type Section = { kind: string; length: string; schedule?: string; wallClass?: string; seamless?: Seamless };
 /** A line that already says what kind of fitting it is. */
 const FITTING_WORD = /\b(TEE|CAP|REDUCER|BEND|ELBOW|ELL|COUPLING|NIPPLE|FLANGE)\b|°/i;
 
@@ -61,7 +90,8 @@ function sectionOf(text: string): Section | null {
   if (/\d\s*("|”|’|'|MM|X\s*\d)|\d{3,}|\d\/\d/.test(rest)) return null;
   const kind = kindSection(rest);
   if (!kind && !schedule && !wallClass) return null;
-  return { ...(kind ?? { kind: "", length: "" }), ...(schedule ? { schedule } : {}), ...(wallClass ? { wallClass } : {}) };
+  const seamless = seamlessOf(t);
+  return { ...(kind ?? { kind: "", length: "" }), ...(schedule ? { schedule } : {}), ...(wallClass ? { wallClass } : {}), ...(seamless ? { seamless } : {}) };
 }
 
 /**
@@ -465,6 +495,8 @@ type Prepared = {
   size: PipeSize | null;
   /** The words of its name that say what it is (TEE, CAP...). */
   kind: Set<string>;
+  /** Seamless, as its name (or note) says. */
+  seamless: Seamless | null;
 };
 type Ranked = ImportMatch & { name: string };
 
@@ -524,12 +556,14 @@ function sameSizes(name: string, note: string, p: Prepared) {
 }
 
 /** How far an inventory item of the same nominal size is from the pipe a line asks for (0 = the same). */
-function sizeDistance(line: PipeSize, lineKind: Set<string>, p: Prepared) {
+function sizeDistance(line: PipeSize, lineKind: Set<string>, p: Prepared, lineSeamless: Seamless | null = null) {
   const s = p.size!;
   let d = 0;
   // A TEE / CAP / REDUCER the line doesn't ask for, or the other way round.
   for (const w of p.kind) if (!lineKind.has(w)) d += 100;
   for (const w of lineKind) if (!p.kind.has(w)) d += 100;
+  // A plain pipe for a seamless line (or the other way round): the seamless one of that size first.
+  if (seamlessDiffers(lineSeamless, p.seamless)) d += 100;
   // More numbers after the size: 45°, 1D, a second size.
   const lineRest = numbers(line.rest);
   if ([...numbers(s.rest)].some((n) => !lineRest.has(n))) d += 50;
@@ -557,6 +591,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       words: new Set(wordsOf(`${item.description} ${item.note ?? ""}`)),
       size: pipeSize(desc),
       kind: new Set(kindOf(item.description)),
+      seamless: seamlessOf(`${item.description} ${item.note ?? ""}`),
     };
   });
   const byId = new Map(prepared.map((p) => [p.item.id, p]));
@@ -629,6 +664,11 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     let text = c.tableRow ? [c.code, c.name].filter(Boolean).join(" ") || c.text : c.text;
     let qty = c.qty;
     let fileNote = c.note && !isLength(c.note) ? c.note.trim() : order.classNote || section?.wallClass || "";
+    // Seamless as the line says it ("2"XSCH40（SMLS）"), else as its heading does ("Ellbow Seamless S.40").
+    const ownSeamless = seamlessOf(`${raw.name ?? raw.text} ${raw.note ?? ""}`);
+    const lineSeamless = ownSeamless ?? section?.seamless ?? null;
+    // The heading's word shows in the line's note, so the user (and the AI's check) see it.
+    if (!ownSeamless && section?.seamless) fileNote = [fileNote, section.seamless === "SMLS" ? "SEAMLESS" : section.seamless === "SEMI-SMLS" ? "SEMI-SEAMLESS" : "NOT SEAMLESS"].filter(Boolean).join(", ");
     let matches = rank(normalizeName(words.join(" ")), note, prepared);
     if (!c.tableRow && words.length && /^\d{1,2}[.)]\d/.test(words[0])) {
       const unglued = [words[0].replace(/^\d{1,2}[.)]/, ""), ...words.slice(1)];
@@ -705,7 +745,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       if (s.family !== size.family) return false;
       if (size.family === "mm" && s.form === size.form) return false;
       const sameSet = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((x) => b.has(x));
-      return sameSet(p.kind, lineKind) && sameSet(numbers(size.rest), numbers(s.rest));
+      return sameSet(p.kind, lineKind) && sameSet(numbers(size.rest), numbers(s.rest)) && !seamlessDiffers(lineSeamless, p.seamless);
     };
     const issuesOf = (list: Ranked[], ranked: boolean) => {
       const [top, second] = list;
@@ -716,7 +756,9 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       if (ranked && second && second.score >= top.score - 0.01 && (!pipe || samePipe(byId.get(second.item.id)!))) out.push("similar");
       // A concentric reducer is not an eccentric one.
       const otherLength = /CENTRIC/.test(note + p.note) && note !== p.note;
-      if ((!pipe && !sameSizes(top.name, note, p)) || otherLength) out.push("size");
+      // A seamless line is another item than a plain pipe of the same size: it comes in under its
+      // own name, as a size that isn't in the inventory does.
+      if ((!pipe && !sameSizes(top.name, note, p)) || otherLength || seamlessDiffers(lineSeamless, p.seamless)) out.push("size");
       const otherThing = lineWords.some((w) => !p.words.has(w));
       if (((top.score < 0.92 && !pipe) || otherThing) && !out.includes("size")) out.push("fuzzy");
       return out;
@@ -764,7 +806,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     const top = keep[0] && byId.get(keep[0].item.id)!;
     const otherKind = top != null && [...top.kind].some((w) => !lineKind.has(w));
     if (size && (itemIssues.includes("size") || itemIssues.includes("missing") || (itemIssues.includes("fuzzy") && otherKind))) {
-      const distance = new Map(prepared.filter((p) => p.size?.key === size.key).map((p) => [p, sizeDistance(size, lineKind, p) - (samePipe(p) ? 1000 : 0)]));
+      const distance = new Map(prepared.filter((p) => p.size?.key === size.key).map((p) => [p, sizeDistance(size, lineKind, p, lineSeamless) - (samePipe(p) ? 1000 : 0)]));
       const same = [...distance.keys()]
         .sort((a, b) => distance.get(a)! - distance.get(b)!)
         .slice(0, 5)
@@ -778,6 +820,12 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       }
     }
 
+    // Whichever way the item was chosen (a B / C class pick too): a seamless line is never matched
+    // to a plain item, and the red line says why.
+    const closest = keep[0] && byId.get(keep[0].item.id)!;
+    const otherMake = Boolean(closest && seamlessDiffers(lineSeamless, closest.seamless));
+    if (otherMake && !itemIssues.includes("size")) itemIssues = [...itemIssues.filter((x) => x !== "fuzzy"), "size"];
+    const why = otherMake ? `The file says ${seamlessWords(lineSeamless)}; ${closest!.item.description} in the inventory is ${seamlessWords(closest!.seamless)}.` : "";
     const issues = [...itemIssues];
     if (qty == null) issues.push("qty-missing");
     else if (c.qtyConf != null && c.qtyConf < 80) issues.push("qty-unclear");
@@ -789,6 +837,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       issues,
       ...(fileLength ? { length: fileLength } : {}),
       ...(fileNote ? { note: fileNote } : {}),
+      ...(why ? { why } : {}),
     });
   }
   return rows;

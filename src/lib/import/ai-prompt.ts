@@ -71,6 +71,7 @@ HOW CUSTOMERS WRITE THE SAME THINGS
 - Reducer: RED, REDUCER; CON / CONC = CONCENTRIC, ECC = ECCENTRIC.
 - Flange: WN / WNRF / weld neck, SO / slip on, BL / blind; RF raised face, FF flat face, RTJ = RJ = ring type joint; class 150 = 150# = 150 LB = CL150.
 - Material: CS, MS, carbon steel, A234 WPB, A105, A106, Q235; SS / stainless 304, 316, 316L, F316L, F321; alloy (P11, P22, F11...).
+- Seamless: SMLS, SEAMLESS, 无缝, 纯无缝 (pure seamless), also in brackets ("2"XSCH40（SMLS）"), is part of the item: such a line is never an inventory item that doesn't say seamless ("seamless asked, item is not" is a difference). SEMI-SMLS is semi-seamless; NOT SEAMLESS and ERW are not seamless.
 - Ends: BW = butt weld; SW socket weld; THD threaded.
 
 WHAT TO RETURN
