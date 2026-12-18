@@ -193,10 +193,9 @@ export function SheetRibbon(p: Props) {
                 p.onDone();
               }}
               className="h-6 w-36 rounded-sm border border-[#c8c8c8] bg-white px-1 text-[12px] outline-none focus:border-[#217346] disabled:opacity-50"
-              style={{ fontFamily: `"${font}"` }}
             >
               {fontList.map((f) => (
-                <option key={f} value={f} style={{ fontFamily: `"${f}"` }}>
+                <option key={f} value={f}>
                   {f}
                 </option>
               ))}

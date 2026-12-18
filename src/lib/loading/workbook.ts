@@ -50,7 +50,12 @@ export type WbSheet = {
   cols: number;
 };
 
-export type Workbook = { sheets: WbSheet[] };
+/**
+ * `increasePct`: the INVOICE's price increase typed in the Increase % box (null / missing = the
+ * average of the others); `linePct`: a line's own % typed in its Diff % (by line key). Saved with
+ * the sheets; the editor keeps them on its own while editing.
+ */
+export type Workbook = { sheets: WbSheet[]; increasePct?: number | null; linePct?: Record<string, number> };
 
 export type Err = { error: string };
 export type Value = number | string | boolean | null | Err;

@@ -109,6 +109,17 @@ export type CustomerRow = {
 
 export type CustomerInsert = Omit<CustomerRow, "id" | "created_at" | "updated_at">;
 
+/** A company the containers are shipped with: its name and address go on the loading's letterhead. */
+export type ShippingCompanyRow = {
+  id: string;
+  name: string;
+  address: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ShippingCompanyInsert = Omit<ShippingCompanyRow, "id" | "created_at" | "updated_at">;
+
 export type QuotationRow = {
   id: string;
   quote_no: string;
@@ -246,6 +257,7 @@ export type Database = {
       >;
       inventory_items: Table<InventoryItemRow, InventoryItemInsert>;
       customers: Table<CustomerRow, CustomerInsert>;
+      shipping_companies: Table<ShippingCompanyRow, ShippingCompanyInsert>;
       loadings: Table<LoadingRow, LoadingInsert>;
       quotations: Table<QuotationRow, Partial<QuotationRow> & { customer_name: string }>;
       quotation_items: Table<

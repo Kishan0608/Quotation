@@ -20,8 +20,10 @@
   --color-excel-700: #217346;
   --color-excel-800: #185c37;
 
-  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Consolas, monospace;
+  /* Sans-serif everywhere on screen (the user, 2026-12-18); Chinese text falls back to the system's sans (Microsoft YaHei). */
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  /* No monospace either: "font-mono" is the same sans-serif, with even-width figures. */
+  --font-mono: var(--font-sans);
 
   --shadow-card: 0 1px 2px 0 rgb(15 23 42 / 0.04), 0 1px 3px 0 rgb(15 23 42 / 0.06);
   --shadow-pop: 0 10px 30px -10px rgb(15 23 42 / 0.25), 0 4px 10px -4px rgb(15 23 42 / 0.1);
@@ -62,6 +64,26 @@
   }
   body {
     @apply bg-slate-50 font-sans text-slate-900 antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  /* Every small thing in the panel's sans-serif: form controls, code, keys, the toasts. */
+  button,
+  input,
+  select,
+  textarea,
+  optgroup,
+  option {
+    font-family: inherit;
+  }
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+  }
+  [data-sonner-toaster] {
+    font-family: var(--font-sans) !important;
   }
   ::selection {
     @apply bg-brand-200 text-brand-950;

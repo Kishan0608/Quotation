@@ -1967,7 +1967,7 @@ export function SheetGrid({
         <div className="flex w-24 shrink-0 items-center justify-center border-r border-[#d4d4d4] text-[13px] text-slate-700">
           {nameBox}
         </div>
-        <div className="flex shrink-0 items-center border-r border-[#d4d4d4] px-2.5 font-serif text-sm text-slate-400 italic">
+        <div className="flex shrink-0 items-center border-r border-[#d4d4d4] px-2.5 text-sm text-slate-400 italic">
           fx
         </div>
         <input
@@ -2662,6 +2662,7 @@ function cellStyle(f: CellFmt | undefined, selected: boolean): CSSProperties {
   if (!f) return {};
   const pad = f.indent ? 6 + f.indent * 9 : undefined;
   return {
+    // The cell's own font, as in Excel (the user, 2026-12-18: the sheets look as the downloaded file).
     fontFamily: f.font ? `"${f.font}", ${FONT.fontFamily}` : undefined,
     fontSize: f.size ? ptToPx(f.size) : undefined,
     fontWeight: f.b ? 700 : undefined,

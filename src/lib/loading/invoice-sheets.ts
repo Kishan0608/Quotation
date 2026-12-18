@@ -1,4 +1,5 @@
 import { chargeLabel, chargePct, computeLoading, containersText } from "./calc";
+import { invoiceLines, packingBlocks, type InvoiceLine, type PriceRefs } from "./invoice-lines";
 import { sheet1Layout, sheet1Virtual } from "./sheet1";
 import { shiftSheet } from "./sheet-ops";
 import { TEMPLATE } from "./template";
@@ -124,18 +125,39 @@ function sheetContainers(wb: Workbook): number | null {
 }
 
 /**
- * Inland and loading charges go by the containers (the user's rule): 9000 / 1800 for 2 containers
- * are 4500 / 900 for 1. A typed amount is scaled; "=4500*2" counts the containers. Other charges
- * (CO, insurance, commission, tax) don't depend on the containers and stay.
+ * An ACT INV charge that goes by the containers (the user, 2026-12-18: "inland charges, loading,
+ * insurance and others charge half if the container is one"): every charge line (INLAND, LOADING
+ * & CO, CO, INSURANCE, EXPORT / LOCAL CHARGES, GYPSUM BOARD, a typed "FRT & OTHER" ...) but the
+ * commission, the tax and the round-off; never an advance, discount or payment taken off.
+ */
+export function perContainerCharge(label: string): boolean {
+  const kind = chargeKind(label);
+  if (kind === "commission" || kind === "tax" || kind === "round") return false;
+  return !/ADVANCE|\bLESS\b|DISCOUNT|\bPAID\b|BALANCE|DEDUCT|REFUND|RECEIVED/i.test(label);
+}
+
+/**
+ * A charge line that the containers change (the halving, and the card that shows it on ACT INV): its
+ * name goes by them, and it is not a freight formula (that one counts its containers itself:
+ * =3300*2*6.8). A typed freight ("ADD: FRT & OTHER 19000") is one.
+ */
+export function containerCharge(label: string, amount: WbCell | undefined): boolean {
+  if (!amount || !perContainerCharge(label)) return false;
+  return !(amount.f && chargeKind(label) === "freight");
+}
+
+/**
+ * The charges for another number of containers: 9000 / 1800 / 400 for 2 containers are 4500 / 900 /
+ * 200 for 1. A typed amount is scaled; "=4500*2" counts the containers. A freight formula is left to
+ * the freight line's own count (=3300*2*6.8); commission and tax follow the goods, not the containers.
  */
 function scalePerContainer(act: WbSheet, from: number, to: number) {
   if (!(from > 0) || !(to > 0) || from === to) return;
   const total = totalRowOf(act) ?? 40;
   for (let r = 17; r < total; r++) {
-    const kind = chargeKind(vText(act, `B${r}`));
-    if (kind !== "inland" && kind !== "loading") continue;
+    const label = vText(act, `B${r}`);
     const e = act.cells[`E${r}`];
-    if (!e) continue;
+    if (!e || !containerCharge(label, e)) continue;
     if (!e.f && typeof e.v === "number") act.cells[`E${r}`] = { ...e, v: Math.round(((e.v * to) / from) * 100) / 100 };
     else {
       const m = e.f?.match(/^=\s*([\d.]+)\s*\*\s*(\d{1,2})\s*$/);
@@ -461,6 +483,8 @@ export function nextInvoiceSheets(prev: Workbook, doc: LoadingDoc, lastContainer
 
 /** A Packing List cell that only shows Sheet1 (one cell, or several added up): a line the panel made. */
 const PL_LINK_RE = /^=\s*Sheet1![A-H]\d+(?:\s*\+\s*Sheet1![A-H]\d+)*\s*$/i;
+/** A container's heading the panel wrote on the Packing List (Sheet1's date line: ="" & Sheet1!A2). */
+const PL_HEAD_RE = /^=\s*""\s*&\s*Sheet1!A\d+\s*$/i;
 /** The rows under the Packing List's lines: packing, containers, quantity, amounts, E.&.O.E. */
 const PL_END_A = /^(?:Packing|Total\s*Cont|Quantity|USD\s*Amount|RMB\s*Amount|E\.?\s*&\.?\s*O\.?\s*E)/i;
 const PL_COLS = ["B", "C", "D", "E", "F", "G", "H"];
@@ -529,7 +553,16 @@ function clearPackingLines(wb: Workbook): Workbook {
   const t = pl0 ? tableRows(pl0) : null;
   if (!pl0 || !t) return wb;
   const sheet: WbSheet = { ...pl0, cells: { ...pl0.cells } };
-  for (let r = t.start; r < t.stop; r++) for (const col of PL_COLS) if (PL_LINK_RE.test(sheet.cells[`${col}${r}`]?.f ?? "")) put(sheet, `${col}${r}`, null);
+  for (let r = t.start; r < t.stop; r++)
+    for (const col of PL_COLS) {
+      const c = sheet.cells[`${col}${r}`];
+      if (PL_LINK_RE.test(c?.f ?? "")) put(sheet, `${col}${r}`, null);
+      else if (PL_HEAD_RE.test(c?.f ?? "")) {
+        const s = { ...c!.s };
+        delete s.b;
+        sheet.cells[`${col}${r}`] = { s };
+      }
+    }
   return compactTable({ sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) }, "Packing List");
 }
 
@@ -540,12 +573,68 @@ function clearPackingLines(wb: Workbook): Workbook {
  */
 export const withoutPanelLines = (wb: Workbook): Workbook => withLooks(compactTable(syncInvoiceLines(clearPackingLines(wb)), "Performa"));
 
+/** A free row of the table: nothing in B..H but the template's blank amount. */
+const isFreeRow = (sheet: WbSheet, r: number) =>
+  PL_COLS.every((col) => {
+    const c = sheet.cells[`${col}${r}`];
+    if (!c) return true;
+    if (c.f != null) return BLANK_AMT.test(c.f);
+    return c.v == null || String(c.v).trim() === "";
+  });
+
+type TableLine = { cells: Record<string, { v?: string | number | null; f?: string }>; bold?: boolean };
+
 /**
- * The Packing List has NO item lines, as on all the user's files (the user, 2026-12-08: "no items
- * shows here", for the INVOICE too; this replaces the lines from Sheet1 of 2026-12-07). Lines the
- * panel made before (cells showing Sheet1) are cleared; anything typed on the sheet stays, and so do
- * the product heading, N/M, the sums row and "Packing: IN BULK". The quantity line takes this
- * loading's pieces from Sheet1's total (an old figure such as "34064PCS ONLY." was the last shipment's).
+ * Lines written into the free rows of a sheet's table, top down (rows typed on the sheet stay where
+ * they are). Too few free rows: rows go in above the table's last row, as Excel's Insert Row, so the
+ * sums under it take them in.
+ */
+function writeTableLines(wb0: Workbook, name: string, lines: TableLine[]): Workbook {
+  let wb = wb0;
+  let sheet0 = sheetOf(wb, name);
+  let t = sheet0 ? tableRows(sheet0) : null;
+  if (!sheet0 || !t || !lines.length) return wb;
+  const freeRows = (sh: WbSheet, tt: { start: number; stop: number }) => {
+    const out: number[] = [];
+    for (let r = tt.start; r < tt.stop; r++) if (isFreeRow(sh, r)) out.push(r);
+    return out;
+  };
+  let free = freeRows(sheet0, t);
+  if (free.length < lines.length) {
+    wb = shiftSheet(wb, name, { axis: "r", at: t.stop - 1, count: lines.length - free.length });
+    sheet0 = sheetOf(wb, name)!;
+    t = tableRows(sheet0);
+    if (!t) return wb0;
+    free = freeRows(sheet0, t);
+  }
+  const sheet: WbSheet = { ...sheet0, cells: { ...sheet0.cells } };
+  lines.forEach((line, i) => {
+    const r = free[i];
+    if (r == null) return;
+    for (const [col, cell] of Object.entries(line.cells)) {
+      const a = `${col}${r}`;
+      const base: CellStyle = sheet.cells[a]?.s ?? (col === "B" || col === "A" ? S.label : S.amount);
+      const s = line.bold ? { ...base, b: true } : base;
+      if (cell.f == null && (cell.v == null || cell.v === "")) sheet.cells[a] = { s };
+      else sheet.cells[a] = { ...(cell.f != null ? { f: cell.f } : { v: cell.v }), s };
+    }
+  });
+  return { sheets: wb.sheets.map((sh) => (sh.name === name ? sheet : sh)) };
+}
+
+/** The table's column whose heading says `re` (C..H), or null. */
+function headCol(sheet: WbSheet, hr: number, re: RegExp): string | null {
+  return ["C", "D", "E", "F", "G", "H"].find((c) => re.test(vText(sheet, `${c}${hr}`))) ?? null;
+}
+const sumOf = (col: string, rows: number[]) => `=${rows.map((r) => `Sheet1!${col}${r}`).join("+")}`;
+
+/**
+ * The Packing List's lines from Sheet1, container by container (the user, 2026-12-18; this replaces
+ * "no item lines" of 2026-12-08): with more than one container, each starts with its Sheet1 date
+ * line in bold; under it each item of that container once, in the standard quotation order, with its
+ * kg and pieces added up from Sheet1. Lines the panel wrote before are cleared first; anything typed
+ * on the sheet stays, and so do the product heading, N/M, the sums row and "Packing: IN BULK". The
+ * quantity line takes this loading's pieces from Sheet1's total.
  */
 export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers" | "items" | "loading_date">): Workbook {
   const pl0 = sheetOf(clearPackingLines(wb), "Packing List");
@@ -554,12 +643,36 @@ export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers"
   const sheet: WbSheet = { ...pl0, cells: { ...pl0.cells } };
 
   // Quantity: "NNNNPCS ONLY." (the last shipment's, or the panel's sum of its old lines) -> this loading's.
+  const layout = sheet1Layout(doc);
   const qtyRow = rowOf(sheet, /^Quantity/i, t?.stop ?? 1);
   const q = qtyRow ? sheet.cells[`B${qtyRow}`] : undefined;
-  const oldPcs = q?.f ? /^=\s*TEXT\(\s*SUM\(.*PCS ONLY\./i.test(q.f) : /^\s*\d[\d,]*\s*PCS/i.test(vText(sheet, `B${qtyRow}`));
-  if (qtyRow && oldPcs && doc.items.some((i) => i.description.trim())) put(sheet, `B${qtyRow}`, { f: `=TEXT(Sheet1!D${sheet1Layout(doc).grandRow},"0")&"PCS ONLY."` });
-  return { sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) };
+  const oldPcs = q?.f ? /^=\s*TEXT\(\s*(?:SUM\(.*|Sheet1!D\d+\s*,.*)PCS ONLY\./i.test(q.f) : /^\s*\d[\d,]*\s*PCS/i.test(vText(sheet, `B${qtyRow}`));
+  if (qtyRow && oldPcs && doc.items.some((i) => i.description.trim())) put(sheet, `B${qtyRow}`, { f: `=TEXT(Sheet1!D${layout.grandRow},"0")&"PCS ONLY."` });
+  const out: Workbook = { sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) };
+  if (!t) return out;
+
+  const kgCol = headCol(sheet, t.hr, /KG/i);
+  // TOT PCS (or a quantity column that is not the kg one).
+  const pcsCol =
+    headCol(sheet, t.hr, /PCS|PIECE/i) ??
+    ["C", "D", "E", "F", "G", "H"].find((c) => c !== kgCol && /QN?TY|QUANTITY/i.test(vText(sheet, `${c}${t.hr}`))) ??
+    (kgCol === "C" ? "D" : "C");
+  const blocks = packingBlocks(layout);
+  const many = blocks.length > 1;
+  const lines: TableLine[] = [];
+  for (const b of blocks) {
+    if (many) lines.push({ cells: { B: { f: `=""&Sheet1!A${b.dateRow}` } }, bold: true });
+    for (const l of b.lines) {
+      const cells: TableLine["cells"] = { B: { f: `=Sheet1!A${l.rows[0]}` }, [pcsCol]: { f: sumOf("D", l.rows) } };
+      if (kgCol && kgCol !== pcsCol) cells[kgCol] = { f: sumOf("E", l.rows) };
+      lines.push({ cells });
+    }
+  }
+  return writeTableLines(out, "Packing List", lines);
 }
+
+/** The INVOICE unit price the panel writes: the final RMB price in USD, =ROUND(12.5/6.8,4). */
+const OWN_PRICE = /^=\s*ROUND\(\s*-?[\d.]+\s*\/\s*[\d.]+\s*,\s*\d+\s*\)\s*$/i;
 
 /**
  * An INVOICE cell the panel made from Sheet1 (or its own QNTY × UNIT PRICE), or the template's
@@ -567,17 +680,21 @@ export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers"
  */
 const INV_OWN = (f: string) =>
   /^=[\s()+\-*/.,\d]*(?:Sheet1![A-H]\d+[\s()+\-*/.,\d]*)+$/i.test(f) ||
+  OWN_PRICE.test(f) ||
   (/^=\s*(?:IF|ROUND)\(/i.test(f) && /Sheet1!/i.test(f)) ||
   /^=\s*[C-H]\d+\s*\*\s*[C-H]\d+\s*$/i.test(f) ||
   /^=\s*IF\(\s*OR\(\s*[C-H]\d+\s*=\s*""\s*,\s*[C-H]\d+\s*=\s*""\s*\)\s*,\s*""\s*,\s*[C-H]\d+\s*\*\s*[C-H]\d+\s*\)\s*$/i.test(f);
 
 /**
- * The INVOICE has NO item lines, as on all the user's files (the user, 2026-12-08; this replaces the
- * lines from Sheet1 of 2026-12-07): a line the panel made before (a row with cells showing Sheet1) is
- * cleared; rows typed on the INVOICE stay. Its USD Amount, when empty or the panel's words of its own
- * total (0 without lines), shows ACT INV's: the China file's 总货值 once a China file is uploaded.
+ * The INVOICE's lines (the user, 2026-12-18; this replaces "no item lines" of 2026-12-08): each item
+ * of Sheet1 once (all containers added up), in the standard quotation order, at its FINAL price
+ * (invoice-lines.ts) in USD: the description shows Sheet1's, the quantity adds up Sheet1's pieces (or
+ * kg when the column says QNTY IN KGS, the price then per kg), the amount is QNTY × UNIT PRICE. Lines
+ * the panel wrote before are cleared first; rows typed on the INVOICE stay. Without `fill` (a saved
+ * loading as it opens) only the old lines are cleared. Its USD Amount, when empty or the panel's words
+ * of its own total, shows ACT INV's: the China file's 总货值 once a China file is uploaded.
  */
-export function syncInvoiceLines(wb0: Workbook): Workbook {
+export function syncInvoiceLines(wb0: Workbook, fill?: { lines: InvoiceLine[] }): Workbook {
   const old = sheetOf(wb0, "INVOICE");
   if (!old) return wb0;
   const t0 = tableRows(old);
@@ -585,7 +702,11 @@ export function syncInvoiceLines(wb0: Workbook): Workbook {
   if (t0) {
     for (let r = t0.start; r < t0.stop; r++) {
       if (!PL_COLS.some((col) => /Sheet1!/i.test(cleared.cells[`${col}${r}`]?.f ?? ""))) continue;
-      for (const col of PL_COLS) if (INV_OWN(cleared.cells[`${col}${r}`]?.f ?? "")) put(cleared, `${col}${r}`, null);
+      // The panel's cells of the row: its formulas, and the unit price it writes as a number.
+      for (const col of PL_COLS) {
+        const c = cleared.cells[`${col}${r}`];
+        if (INV_OWN(c?.f ?? "") || (col !== "B" && c?.f == null && typeof c?.v === "number")) put(cleared, `${col}${r}`, null);
+      }
     }
   }
   // Its table 7 rows (the totals and the words under it move up with it).
@@ -602,7 +723,62 @@ export function syncInvoiceLines(wb0: Workbook): Workbook {
   if (usdRow && actUsd && ((!vText(sheet, `B${usdRow}`).trim() && !usdCell?.f) || (ownWords != null && usdCell?.f === ownWords))) {
     put(sheet, `B${usdRow}`, { f: `='${ACT}'!${actUsd}` }, { font: "Century Gothic", size: 10, b: true });
   }
-  return { sheets: wb.sheets.map((sh) => (sh.name === "INVOICE" ? sheet : sh)) };
+  const out: Workbook = { sheets: wb.sheets.map((sh) => (sh.name === "INVOICE" ? sheet : sh)) };
+  if (!fill?.lines.length || !t) return out;
+  const qtyCol = headCol(sheet, t.hr, /QN?TY|QUANTITY/i) ?? "C";
+  const priceCol = headCol(sheet, t.hr, /PRICE|RATE/i) ?? "D";
+  // All in RMB (the user, 2026-12-18): the unit price is the final RMB price per piece as it is, so
+  // the quantity is pieces and the amount RMB. The headings say so (QNTY IN KGS -> QNTY IN PCS, AMT
+  // IN USD -> AMT IN RMB, Total Value in USD -> in RMB).
+  const heading = (a: string, text: string) => {
+    if (text !== vText(sheet, a)) put(sheet, a, { v: text });
+  };
+  heading(`${qtyCol}${t.hr}`, vText(sheet, `${qtyCol}${t.hr}`).replace(/\bKGS?\b|\bKILOS?\b/i, "PCS") || "QNTY IN PCS");
+  heading(`${amtCol}${t.hr}`, vText(sheet, `${amtCol}${t.hr}`).replace(/\bUSD\b|US\$|\$/i, "RMB") || "AMT IN RMB");
+  const lines: TableLine[] = fill.lines.map((l) => ({
+    cells: {
+      B: { f: `=Sheet1!A${l.rows[0]}` },
+      [qtyCol]: { f: sumOf("D", l.rows) },
+      [priceCol]: { v: l.final == null ? null : Math.round(l.final * 1e4) / 1e4 },
+      [amtCol]: { f: "" },
+    },
+  }));
+  // The amount: QNTY × UNIT PRICE (blank while either is), on the row each line lands on.
+  const written = writeTableLines({ sheets: out.sheets.map((sh) => (sh.name === "INVOICE" ? sheet : sh)) }, "INVOICE", lines);
+  const inv = sheetOf(written, "INVOICE")!;
+  const tt = tableRows(inv);
+  if (!tt) return written;
+  const cells = { ...inv.cells };
+  const noDollar = (a: string) => {
+    const c = cells[a];
+    if (c?.s?.fmt && DOLLAR.test(c.s.fmt)) cells[a] = { ...c, s: { ...c.s, fmt: c.s.fmt.replace(DOLLAR, "") } };
+    DOLLAR.lastIndex = 0;
+  };
+  for (let r = tt.start; r < tt.stop; r++) {
+    if (cells[`${amtCol}${r}`]?.f === "") cells[`${amtCol}${r}`] = { ...cells[`${amtCol}${r}`], f: `=IF(OR(${qtyCol}${r}="",${priceCol}${r}=""),"",${qtyCol}${r}*${priceCol}${r})` };
+    noDollar(`${amtCol}${r}`);
+  }
+  // The total: "in RMB", no "$" before it.
+  noDollar(`${amtCol}${tt.stop}`);
+  for (const col of ["A", "B", "C", "D"]) {
+    const a = `${col}${tt.stop}`;
+    const text = vText(inv, a);
+    if (/\bUSD\b/i.test(text)) cells[a] = { ...cells[a], v: text.replace(/\bUSD\b/i, "RMB") };
+  }
+  return { sheets: written.sheets.map((sh) => (sh.name === "INVOICE" ? { ...inv, cells } : sh)) };
+}
+
+/** INVOICE row -> the Sheet1 row its line shows (=Sheet1!A17), for the price columns beside it on the screen. */
+export function invoiceLineRows(wb: Workbook): Map<number, number> {
+  const out = new Map<number, number>();
+  const inv = sheetOf(wb, "INVOICE");
+  const t = inv ? tableRows(inv) : null;
+  if (!inv || !t) return out;
+  for (let r = t.start; r < t.stop; r++) {
+    const m = (inv.cells[`B${r}`]?.f ?? "").match(/^=\s*Sheet1!A(\d+)\s*$/i);
+    if (m) out.set(r, Number(m[1]));
+  }
+  return out;
 }
 
 /** A heading label of the details block (Consignee:, Date:, Invoice No:, Payment Term:, ...): bold text ending in ":". */
@@ -633,6 +809,97 @@ export function withEvenLabels(wb: Workbook): Workbook {
   return changed ? { sheets } : wb;
 }
 
+/** The consignee's name on the user's INVOICE (all 196 saved loadings): Book Antiqua 10, bold. */
+const NAME_LOOK = { font: "Book Antiqua", size: 10 };
+/** The consignee's address lines on the user's INVOICE: Book Antiqua 8, not bold. */
+const ADDRESS_LOOK = { font: "Book Antiqua", size: 8 };
+
+/**
+ * The consignee under "Consignee:" one way on the first 4 sheets (the user, 2026-12-18: "the name
+ * dark and the address not dark and small, fixed, on the first 4 sheets"): its name (row 8) bold,
+ * its address lines (rows 9-10) not bold and smaller, in the INVOICE's look (Book Antiqua 10 bold /
+ * 8; the user's files had ACT INV's address bold 10 and the Performa's typed in plain 11). Only the
+ * look changes; a sheet without "Consignee:" over it is left alone.
+ */
+export function withConsigneeLook(wb: Workbook): Workbook {
+  const inv = sheetOf(wb, "INVOICE");
+  const invName = inv?.cells.A8?.s;
+  const invAddr = inv?.cells.A9?.s;
+  const name = invName?.b && invName.font ? { font: invName.font, size: invName.size ?? NAME_LOOK.size } : NAME_LOOK;
+  const address = invAddr && !invAddr.b && invAddr.font && (invAddr.size ?? 99) < name.size ? { font: invAddr.font, size: invAddr.size ?? ADDRESS_LOOK.size } : ADDRESS_LOOK;
+  let changed = false;
+  const sheets = wb.sheets.map((sh) => {
+    if (!(LETTERHEAD_SHEETS as readonly string[]).includes(sh.name) || !/^\s*Consignee/i.test(vText(sh, "A7"))) return sh;
+    let cells: Record<string, WbCell> | null = null;
+    const look = (a: string, want: { font: string; size: number }, bold: boolean) => {
+      const c = sh.cells[a];
+      const s0: CellStyle = c?.s ?? {};
+      if (s0.font === want.font && s0.size === want.size && Boolean(s0.b) === bold && s0.h) return;
+      const s: CellStyle = { ...s0, font: want.font, size: want.size, h: s0.h ?? "left" };
+      if (bold) s.b = true;
+      else delete s.b;
+      cells ??= { ...sh.cells };
+      cells[a] = { ...(c ?? {}), s };
+    };
+    look("A8", name, true);
+    look("A9", address, false);
+    look("A10", address, false);
+    if (!cells) return sh;
+    changed = true;
+    return { ...sh, cells };
+  });
+  return changed ? { sheets } : wb;
+}
+
+/** The font most of these cells have, or null. */
+function mostFont(cells: (WbCell | undefined)[]): string | null {
+  const tally = new Map<string, number>();
+  for (const c of cells) if (c?.s?.font) tally.set(c.s.font, (tally.get(c.s.font) ?? 0) + 1);
+  return [...tally].sort((x, y) => y[1] - x[1])[0]?.[0] ?? null;
+}
+
+/**
+ * The details labels (Consignee:, Date:, Invoice No: ...) and the table headings (MARKS & No's ...)
+ * of every invoice sheet in ACT INV's fonts (the user, 2026-12-18: "all dark blue, why is the
+ * Performa not"). On all 196 saved loadings the Performa's labels are Courier New and its headings
+ * Arial, where ACT INV, INVOICE and the Packing List have Century Gothic: the same blue looked pale
+ * in Courier New's thin letters. Only the font changes; colour, size, bold and the values stay.
+ */
+export function withActFonts(wb: Workbook): Workbook {
+  const act = sheetOf(wb, ACT);
+  if (!act) return wb;
+  const labelsOf = (sh: WbSheet) => {
+    const at: string[] = [];
+    for (let r = 6; r <= 14; r++) for (const col of ["A", "C"]) if (isHeadLabel(sh.cells[`${col}${r}`])) at.push(`${col}${r}`);
+    return at;
+  };
+  const HEAD_COLS = ["A", "B", "C", "D", "E", "F", "G", "H"];
+  const headsOf = (sh: WbSheet) => {
+    const t = tableRows(sh);
+    return t ? HEAD_COLS.map((col) => `${col}${t.hr}`).filter((a) => sh.cells[a]?.s?.b && String(sh.cells[a]?.v ?? "").trim()) : [];
+  };
+  const labelFont = mostFont(labelsOf(act).map((a) => act.cells[a]));
+  const headFont = mostFont(headsOf(act).map((a) => act.cells[a]));
+  if (!labelFont && !headFont) return wb;
+  let changed = false;
+  const sheets = wb.sheets.map((sh) => {
+    if (sh.name === ACT || !(INVOICE_SHEETS as readonly string[]).includes(sh.name)) return sh;
+    let cells: Record<string, WbCell> | null = null;
+    const setFont = (a: string, font: string | null) => {
+      const c = sh.cells[a];
+      if (!font || !c?.s || c.s.font === font) return;
+      cells ??= { ...sh.cells };
+      cells[a] = { ...c, s: { ...c.s, font } };
+    };
+    for (const a of labelsOf(sh)) setFont(a, labelFont);
+    for (const a of headsOf(sh)) setFont(a, headFont);
+    if (!cells) return sh;
+    changed = true;
+    return { ...sh, cells };
+  });
+  return changed ? { sheets } : wb;
+}
+
 /** A dollar sign in a number format: "$", [$$-409], \$ or a bare $ (not the [$¥-804] kind). */
 const DOLLAR = /\[\$\$[^\]]*\]|"\$"|\\\$|(?<!\[)\$/g;
 
@@ -653,12 +920,22 @@ export function withoutDollarOnRmb(wb: Workbook): Workbook {
 }
 
 /** How the sheets look, as the user wants them: the labels one size, no "$" on an RMB total. */
-const withLooks = (wb: Workbook): Workbook => withoutDollarOnRmb(withEvenLabels(wb));
+const withLooks = (wb: Workbook): Workbook => withoutDollarOnRmb(withEvenLabels(withActFonts(withConsigneeLook(wb))));
 
-/** The Packing List and the INVOICE after Sheet1, the containers or the rate changed (no item lines on them). */
-export function syncSheetLines(wb: Workbook, doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "usd_rate">): Workbook {
+/**
+ * The Packing List and the INVOICE after Sheet1, the containers, the rate or the prices changed:
+ * their lines from Sheet1 (the INVOICE's at the final prices, from the client's quotations and
+ * previous loadings in `refs`).
+ */
+export function syncSheetLines(
+  wb: Workbook,
+  doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "usd_rate"> & { increase_pct?: number | null; line_pct?: Readonly<Record<string, number>> },
+  refs?: PriceRefs,
+): Workbook {
+  const pl = syncPackingList(wb, doc);
+  const { lines } = invoiceLines(sheet1Layout(doc), refs, doc.increase_pct ?? null, doc.line_pct ?? {});
   // The Performa's table 7 rows too (2026-12-10), as the INVOICE's and the Packing List's.
-  return withLooks(compactTable(syncInvoiceLines(syncPackingList(wb, doc)), "Performa"));
+  return withLooks(compactTable(syncInvoiceLines(pl, { lines }), "Performa"));
 }
 
 /**
@@ -704,6 +981,29 @@ export function withContainers(wb: Workbook, doc: Pick<LoadingDoc, "containers" 
 }
 
 /** A charge line's kind from its text (as on the old files). */
+const chargeWords = (label: string) => label.toUpperCase().replace(/[^A-Z]+/g, " ").trim();
+
+/**
+ * The previous loading's ACT INV row with the same charge as `label` (the same words, its numbers
+ * aside: "OCEAN FREIGHT USD 700 X 2 CONT." = "... X 1 CONT."), else the only row of its kind; null
+ * when there is none.
+ */
+export function sameChargeRow(prev: Workbook, label: string): number | null {
+  const act = sheetOf(prev, ACT);
+  if (!act || !label.trim()) return null;
+  const total = totalRowOf(act) ?? 40;
+  const want = chargeWords(label);
+  const kind = chargeKind(label);
+  const ofKind: number[] = [];
+  for (let r = 17; r < total; r++) {
+    const l = vText(act, `B${r}`);
+    if (!l.trim()) continue;
+    if (chargeWords(l) === want) return r;
+    if (chargeKind(l) === kind) ofKind.push(r);
+  }
+  return ofKind.length === 1 && kind !== "other" ? ofKind[0] : null;
+}
+
 export function chargeKind(label: string): ChargeKind {
   const u = label.toUpperCase();
   if (/CMSN|COMMISSION|\bCOMM\b/.test(u)) return "commission";
@@ -847,3 +1147,36 @@ export function growTableSheet(wb: Workbook, sheetName: string, changes: Record<
 }
 
 export type { WbCell };
+
+/** The sheets that carry the shipping company's letterhead (the user, 2026-12-18: "the first 4"; Sheet1 and the C.O not). */
+export const LETTERHEAD_SHEETS = ["Performa", "ACT INV", "INVOICE", "Packing List"] as const;
+const oneSpace = (s: string) => s.replace(/\s+/g, " ").trim();
+
+/**
+ * The shipping company on the letterhead: its name in A1 and its address in A2 of Performa, ACT INV,
+ * INVOICE and the Packing List, each cell keeping its font, size, colour and merge.
+ */
+export function withShippingCompany(wb: Workbook, company: { name: string; address: string | null }): Workbook {
+  const name = oneSpace(company.name);
+  const address = oneSpace(company.address ?? "");
+  return {
+    sheets: wb.sheets.map((sh) => {
+      if (!(LETTERHEAD_SHEETS as readonly string[]).includes(sh.name)) return sh;
+      const sheet: WbSheet = { ...sh, cells: { ...sh.cells } };
+      put(sheet, "A1", { v: name }, { font: "Bangle", size: 20, b: true, color: "#FF0000", h: "center" });
+      put(sheet, "A2", address ? { v: address } : null, { font: "Garamond", size: 11, h: "center" });
+      return sheet;
+    }),
+  };
+}
+
+/** The company name on the letterhead (ACT INV's A1, else the first of the 4 sheets that has one), or "". */
+export function letterheadName(wb: Workbook | null | undefined): string {
+  if (!wb) return "";
+  for (const n of [ACT, ...LETTERHEAD_SHEETS]) {
+    const s = sheetOf(wb, n);
+    const t = s ? oneSpace(vText(s, "A1")) : "";
+    if (t) return t;
+  }
+  return "";
+}

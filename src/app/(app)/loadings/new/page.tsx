@@ -5,6 +5,7 @@ import { dbErrorMessage } from "@/lib/data/errors";
 import { listParties, loadingSummary } from "@/lib/data/loadings";
 import { todayISO } from "@/lib/format";
 import { newLoading } from "@/lib/loading/defaults";
+import { listShippingCompanies } from "@/lib/data/shipping-companies";
 import { createClient } from "@/lib/supabase/server";
 import { LoadingEditor } from "../loading-editor";
 
@@ -12,7 +13,7 @@ export const metadata: Metadata = { title: "New loading" };
 
 export default async function NewLoadingPage() {
   const supabase = await createClient();
-  const [, { parties, error }, summary] = await Promise.all([requireUser(), listParties(supabase), loadingSummary(supabase)]);
+  const [, { parties, error }, summary, { rows: companies }] = await Promise.all([requireUser(), listParties(supabase), loadingSummary(supabase), listShippingCompanies(supabase)]);
   if (error) {
     return (
       <>
@@ -27,6 +28,7 @@ export default async function NewLoadingPage() {
       id={null}
       initial={doc}
       parties={parties.map(({ party, title, customer_name, consignee }) => ({ party, title, customer_name, consignee }))}
+      companies={companies.map(({ id: cid, name, address }) => ({ id: cid, name, address }))}
     />
   );
 }

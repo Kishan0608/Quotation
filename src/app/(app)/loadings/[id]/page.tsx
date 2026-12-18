@@ -4,6 +4,7 @@ import { PageHeader } from "@/components/ui/page-header";
 import { requireUser } from "@/lib/auth/dal";
 import { dbErrorMessage } from "@/lib/data/errors";
 import { getLoading, listParties } from "@/lib/data/loadings";
+import { listShippingCompanies } from "@/lib/data/shipping-companies";
 import { createClient } from "@/lib/supabase/server";
 import { uuidSchema } from "@/lib/validation";
 import { LoadingEditor } from "../loading-editor";
@@ -14,7 +15,7 @@ export default async function LoadingPage({ params }: PageProps<"/loadings/[id]"
   const id = uuidSchema.safeParse((await params).id);
   if (!id.success) notFound();
   const supabase = await createClient();
-  const [, { loading, error }, { parties }] = await Promise.all([requireUser(), getLoading(supabase, id.data), listParties(supabase)]);
+  const [, { loading, error }, { parties }, { rows: companies }] = await Promise.all([requireUser(), getLoading(supabase, id.data), listParties(supabase), listShippingCompanies(supabase)]);
   if (error) {
     return (
       <>
@@ -30,6 +31,7 @@ export default async function LoadingPage({ params }: PageProps<"/loadings/[id]"
       id={loading.id}
       initial={loading.doc}
       parties={parties.map(({ party: p, title, customer_name, consignee }) => ({ party: p, title, customer_name, consignee }))}
+      companies={companies.map(({ id: cid, name, address }) => ({ id: cid, name, address }))}
     />
   );
 }

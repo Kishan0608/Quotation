@@ -45,6 +45,7 @@ function edgeShadows(side: "t" | "b" | "l" | "r", b?: Border): string[] {
 
 function cellCss(s: CellStyle | undefined, numeric: boolean): CSSProperties {
   return {
+    // The cell's own font, as in Excel (the user, 2026-12-18: the sheets look as the downloaded file).
     fontFamily: s?.font ? `"${s.font}", ${FONT.fontFamily}` : FONT.fontFamily,
     fontSize: s?.size ? Math.round(s.size * (4 / 3) * 10) / 10 : 14.7,
     fontWeight: s?.b ? 700 : 400,
@@ -217,6 +218,8 @@ type Props = {
   mark?: (a: string) => boolean;
   /** A note about the selected cell, next to the formula bar. */
   info?: (a: string) => string | null;
+  /** A small card beside the selected cell (e.g. ACT INV: a charge's previous and current amount). */
+  note?: (a: string) => CellNote | null;
   /** Fill the parent's height (the page gives the workbook a fixed, full-screen size). */
   fill?: boolean;
   /** Fields at the right end of the ribbon (the loading's Consignee, Invoice no. ...). */
@@ -236,13 +239,113 @@ type Props = {
   onMoveRefCol?: (label: string, before: number | null) => void;
 };
 
+/** The card beside the selected cell: a title, label / amount rows (`strong`: the one that counts), a line under them. */
+export type CellNote = { title?: string; rows: { label: string; value: string; strong?: boolean }[]; foot?: string };
+
+/**
+ * The note card, on the selected cell's side with a small pointer to it (the user, 2026-12-18: "a
+ * small pop-up in a container on the field's side", not by the formula bar). It sits in the cell, so
+ * it scrolls with it and goes under the row / column headings; clicks go through it to the cells.
+ * `flip`: on the cell's left (near the sheet's right end).
+ */
+function CellNoteCard({ note, flip }: { note: CellNote; flip: boolean }) {
+  return (
+    <div
+      role="note"
+      className={cn(
+        "pointer-events-none absolute top-[-7px] z-[45] w-max max-w-[280px] min-w-[200px] animate-fade-in rounded-xl border border-slate-200 bg-white px-3 py-2 text-left font-sans text-[11.5px] leading-snug font-normal whitespace-normal text-slate-700 not-italic shadow-pop",
+        flip ? "right-[calc(100%+10px)]" : "left-[calc(100%+10px)]",
+      )}
+    >
+      <span aria-hidden="true" className={cn("absolute top-3 size-2.5 rotate-45 border-slate-200 bg-white", flip ? "-right-[6px] border-t border-r" : "-left-[6px] border-b border-l")} />
+      {note.title ? <p className="mb-1 truncate text-[10.5px] font-semibold tracking-wide text-slate-500 uppercase">{note.title}</p> : null}
+      <div className="space-y-0.5">
+        {note.rows.map((row) => (
+          <div key={row.label} className="flex items-baseline justify-between gap-4">
+            <span className={row.strong ? "text-slate-700" : "text-slate-500"}>{row.label}</span>
+            <span className={cn("num whitespace-nowrap", row.strong ? "font-semibold text-slate-900" : "text-slate-700")}>{row.value}</span>
+          </div>
+        ))}
+      </div>
+      {note.foot ? <p className="mt-1.5 border-t border-slate-100 pt-1.5 text-[11px] text-slate-500">{note.foot}</p> : null}
+    </div>
+  );
+}
+
+/** A screen-only cell that can be typed in (INVOICE Diff %): its value to edit, and what to do with the text typed. */
+type RefEdit = { value: string; onCommit: (text: string) => void };
+
+/** How a screen-only cell's text looks: grey, slanted, a little soft (clear under the mouse). */
+const REF_TEXT =
+  "flex h-full w-full items-center justify-center overflow-hidden px-1.5 text-[11.5px] whitespace-nowrap text-[#64748b] italic blur-[0.35px] transition-[filter,color] hover:text-[#334155] hover:blur-none";
+
 type RefCol = {
   col: number;
   label: string;
   width: number;
   headAt?: (r: number) => boolean;
-  cell: (r: number) => { text: string; title?: string } | null;
+  cell: (r: number) => { text: string; title?: string; edit?: RefEdit } | null;
 };
+
+/**
+ * A screen-only cell the user can type in (the user, 2026-12-18: the INVOICE's Diff % of a line,
+ * 3.39 -> 3.5): it looks as the other screen-only cells ("the same colour"), a click opens a box over
+ * it; leaving the box or Enter keeps the text, Esc puts it back. The box keeps its keys and pastes
+ * from the sheet around it.
+ */
+function RefEditCell({ text, title, edit }: { text: string; title?: string; edit: RefEdit }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const closed = useRef(false);
+  const close = (el: HTMLElement, save: boolean) => {
+    if (closed.current) return;
+    closed.current = true;
+    const next = draft;
+    setDraft(null);
+    if (save && next != null && next.trim() !== edit.value.trim()) edit.onCommit(next);
+    (el.closest("[data-excel-grid]") as HTMLElement | null)?.focus({ preventScroll: true });
+  };
+  if (draft == null)
+    return (
+      <button
+        type="button"
+        title={title}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={() => {
+          closed.current = false;
+          setDraft(edit.value);
+        }}
+        className={cn(REF_TEXT, "cursor-text border-0 bg-transparent p-0")}
+      >
+        {text}
+      </button>
+    );
+  return (
+    <input
+      autoFocus
+      value={draft}
+      aria-label={title ?? "Value"}
+      onChange={(e) => setDraft(e.target.value)}
+      onMouseDown={(e) => e.stopPropagation()}
+      onPaste={(e) => e.stopPropagation()}
+      onCopy={(e) => e.stopPropagation()}
+      onCut={(e) => e.stopPropagation()}
+      onFocus={(e) => e.currentTarget.select()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+          e.preventDefault();
+          close(e.currentTarget, true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          close(e.currentTarget, false);
+        }
+      }}
+      onBlur={(e) => close(e.currentTarget, true)}
+      className="absolute inset-0 z-40 h-full w-full bg-white px-1.5 text-center text-[12px] text-[#1f1f1f] outline-none"
+      style={{ border: `2px solid ${ACCENT}`, ...FONT, fontSize: 12 }}
+    />
+  );
+}
 /** A column on the screen: a sheet column, or a reference column standing before sheet column c. */
 type ShownCol = { c: number; rc?: RefCol };
 
@@ -252,7 +355,7 @@ type Pos = { c: number; r: number };
 type Editing = { value: string; via: "cell" | "bar" };
 
 /** One sheet, typed into like Excel: values, formulas (=E16*0.02), the formula bar and the Home ribbon. */
-export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells, onChange, locked, onUndo, onRedo, canUndo = true, canRedo = true, tabs, menu, mark, info, fill = false, ribbonExtra, suggestAt, onPickItem, suggestNextCol, refCols, onMoveRefCol }: Props) {
+export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells, onChange, locked, onUndo, onRedo, canUndo = true, canRedo = true, tabs, menu, mark, info, note, fill = false, ribbonExtra, suggestAt, onPickItem, suggestNextCol, refCols, onMoveRefCol }: Props) {
   // A reference column being dragged, and where it would go (before this sheet column).
   const [dragRef, setDragRef] = useState<string | null>(null);
   const [dropAt, setDropAt] = useState<number | null>(null);
@@ -387,10 +490,10 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-1 text-[11px] font-bold text-black" style={{ fontFamily: '"Times New Roman", serif' }}>
             {rc.label.toUpperCase()}
           </div>
+        ) : item?.edit ? (
+          <RefEditCell text={item.text} title={item.title} edit={item.edit} />
         ) : item ? (
-          <div className="flex h-full w-full items-center justify-center overflow-hidden px-1.5 text-[11.5px] whitespace-nowrap text-[#64748b] italic blur-[0.35px] transition-[filter,color] hover:text-[#334155] hover:blur-none">
-            {item.text}
-          </div>
+          <div className={REF_TEXT}>{item.text}</div>
         ) : null}
       </td>
     );
@@ -431,6 +534,8 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
     }
   }
   const single = range.c1 === range.c2 && range.r1 === range.r2 ? true : mergeAreas.some((m) => m.c1 === range.c1 && m.c2 === range.c2 && m.r1 === range.r1 && m.r2 === range.r2);
+  // The card beside the selected cell: one cell selected, not while typing in it or painting formats.
+  const noteNow = note && single && !editing && !painter ? note(selA) : null;
 
   // Excel's status bar, its Count and Sum of the selected cells (the user, 2026-12-08: no Average).
   // A merged area counts once.
@@ -1171,6 +1276,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                                 ) : null}
                               </div>
                             ) : null}
+                            {isSel && noteNow ? <CellNoteCard note={noteNow} flip={cEnd >= cols - 3} /> : null}
                           </>
                         )}
                       </td>

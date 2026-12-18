@@ -17,7 +17,7 @@ export default function AppError({ error, reset }: { error: Error & { digest?: s
       <h1 className="mt-4 text-lg font-semibold">Something went wrong</h1>
       <p className="mt-2 text-sm text-slate-500">
         The page could not be loaded. Check your connection and try again.
-        {error.digest ? <span className="mt-2 block font-mono text-xs text-slate-400">Reference: {error.digest}</span> : null}
+        {error.digest ? <span className="mt-2 block num text-xs text-slate-400">Reference: {error.digest}</span> : null}
       </p>
       <div className="mt-6 flex justify-center gap-2">
         <ButtonLink href="/dashboard" variant="outline">

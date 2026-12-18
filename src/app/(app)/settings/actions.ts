@@ -53,5 +53,5 @@ export async function updateCompanySettings(input: unknown): Promise<ActionResul
   if (error) return { ok: false, error: dbErrorMessage(error) };
   if (!data) return { ok: false, error: "Settings row not found. Re-run the database migration." };
   revalidatePath("/", "layout");
-  return { ok: true, data: undefined, message: "Company settings saved." };
+  return { ok: true, data: undefined, message: "Company details saved." };
 }

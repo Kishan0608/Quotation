@@ -49,7 +49,7 @@ export function CustomerForm({ mode, onClose, onSaved }: { mode: CustomerFormMod
   return (
     <Modal
       open
-      variant="drawer"
+      size="lg"
       onClose={onClose}
       locked={saving}
       title={mode.kind === "edit" ? "Edit customer" : "Add customer"}

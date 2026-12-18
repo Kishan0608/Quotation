@@ -15,15 +15,17 @@ import { fmtMoney, fmtNumber, parseNumber } from "@/lib/format";
 import { invoiceNoFor } from "@/lib/loading/calc";
 import { codeInTitle, loadingCode, parseLoadingCode, titleWithCode } from "@/lib/loading/code";
 import { blankContainer, lengthsFor, titleMarkWords, withPartyDetails } from "@/lib/loading/defaults";
-import { ACT, buildInvoiceSheets, fixedUsdAmount, growTableSheet, lockedArea, nextInvoiceSheets, rateOf, syncSheetLines, takesGoodsValue, withContainers, withGoodsValue, withoutPanelLines, withoutRateCell, withRate } from "@/lib/loading/invoice-sheets";
+import { ACT, buildInvoiceSheets, fixedUsdAmount, containerCharge, growTableSheet, withConsigneeLook, invoiceLineRows, lockedArea, sameChargeRow, nextInvoiceSheets, letterheadName, rateOf, syncSheetLines, takesGoodsValue, withContainers, withGoodsValue, withoutPanelLines, withoutRateCell, withRate, withShippingCompany } from "@/lib/loading/invoice-sheets";
 import type { LoadingFileRead } from "@/lib/loading/read-file";
 import { checkNote } from "@/lib/loading/scan-check";
 import { inrRateOf, inrSheetName, inrSheetOf, syncInrSheet, withoutInrSheet } from "@/lib/loading/sheet2";
 import { applyClientPrices, clientLength, itemKey, keepsChinaLengths, keptLength, priceBook, type PriceBook } from "@/lib/loading/prices";
-import { buildSheet1, SHEET1_FIELDS, type ItemField } from "@/lib/loading/sheet1";
+import { buildSheet1, SHEET1_FIELDS, sheet1Virtual, type ItemField } from "@/lib/loading/sheet1";
 import { isBlankItem, needsPrice, priceFromText, type KeyedItem } from "@/lib/loading/sheet-lines";
 import { fillThickness, findStockItem } from "@/lib/loading/thickness";
 import type { CustomerPick } from "@/lib/customers/schema";
+import { companyKey, type ShippingCompanyPick } from "@/lib/shipping/schema";
+import { invoiceLines, type PriceRefs } from "@/lib/loading/invoice-lines";
 import type { PickerItem } from "@/lib/inventory/types";
 import type { LoadingContainer, LoadingDoc, LoadingItem } from "@/lib/loading/types";
 import { evaluate, evaluateFormula, parseAddr, resolveNames, unresolveNames, type VirtualSheet, type WbCell, type Workbook } from "@/lib/loading/workbook";
@@ -31,14 +33,19 @@ import { importOldLoadingsFromDisk, loadingStart, loadPartyDefaults, oldLoadings
 import { ChinaFileDialog } from "./china-file-dialog";
 import { AddQuotationButton } from "./quotation-pick";
 import { LoadingRibbonFields, type ConsigneeOption } from "./ribbon-fields";
-import { ExcelTabs, WorkbookGrid, type MenuItem } from "./workbook-grid";
+import { ExcelTabs, WorkbookGrid, type CellNote, type MenuItem } from "./workbook-grid";
 
 type Party = { party: string; title: string; customer_name: string; consignee: string };
-type Props = { id: string | null; initial: LoadingDoc; parties: Party[] };
+type PriceRefEntryLike = { price: number; ref?: string | null; date?: string | null };
+type Props = { id: string | null; initial: LoadingDoc; parties: Party[]; companies?: ShippingCompanyPick[] };
 
 /** The loading while it is edited: items keyed to their rows on Sheet1, and its invoice sheets. */
-type Doc = Omit<LoadingDoc, "items" | "sheets"> & { items: KeyedItem[]; sheets: Workbook };
-type Snapshot = Pick<Doc, "items" | "containers" | "sheets" | "title" | "client_info" | "client_info_2" | "shipping_line" | "container_type">;
+/**
+ * `increase_pct`: the INVOICE's typed price increase (Increase % box; null = the average), saved in
+ * sheets.increasePct; `line_pct`: a line's own % typed in its Diff % (by line key), in sheets.linePct.
+ */
+type Doc = Omit<LoadingDoc, "items" | "sheets"> & { items: KeyedItem[]; sheets: Workbook; increase_pct: number | null; line_pct: Record<string, number> };
+type Snapshot = Pick<Doc, "items" | "containers" | "sheets" | "title" | "client_info" | "client_info_2" | "shipping_line" | "container_type" | "increase_pct" | "line_pct">;
 
 const SHEET1 = "Sheet1";
 /** The sheets of the user's loading files; any other sheet is one the user added with the + tab. */
@@ -48,8 +55,10 @@ const BAD_NAME = /[:\\/?*[\]]/;
 /** A sheet name as formulas write it: 'My sheet'!A1 when it has more than letters / digits. */
 const refName = (name: string) => (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`);
 const withKeys = (items: LoadingItem[]): KeyedItem[] => items.map((i) => ({ ...i, key: newKey() }));
-const stripKeys = (d: Doc): LoadingDoc => ({
+const stripKeys = ({ increase_pct, line_pct, ...d }: Doc): LoadingDoc => ({
   ...d,
+  // The typed increase and the lines' own % go with the sheets (no column of their own).
+  sheets: { ...d.sheets, increasePct: increase_pct, linePct: Object.keys(line_pct).length ? line_pct : undefined },
   items: d.items
     .filter((i) => !isBlankItem(i))
     .map((i) => {
@@ -62,7 +71,7 @@ const blankItem = (container: number): KeyedItem => ({ key: newKey(), descriptio
 /** Lines whose price follows the rule (not typed, not as on an old file). */
 const followsRule = (i: LoadingItem) => i.price_from !== "typed" && i.price_from !== "file";
 const cleanTitle = (t: string) => t.replace(/[（(]\s*LOADING[^)）]*[)）]?\s*$/i, "").replace(/[（(]\s*$/, "").trim();
-const snapshot = (d: Doc): Snapshot => ({ items: d.items, containers: d.containers, sheets: d.sheets, title: d.title, client_info: d.client_info, client_info_2: d.client_info_2, shipping_line: d.shipping_line, container_type: d.container_type });
+const snapshot = (d: Doc): Snapshot => ({ items: d.items, containers: d.containers, sheets: d.sheets, title: d.title, client_info: d.client_info, client_info_2: d.client_info_2, shipping_line: d.shipping_line, container_type: d.container_type, increase_pct: d.increase_pct, line_pct: d.line_pct });
 
 /** Sets one cell of a sheet (keeping its style), as a new workbook. */
 function setCell(wb: Workbook, sheetName: string, a: string, cell: WbCell | null): Workbook {
@@ -96,7 +105,8 @@ function applyConsigneeToSheets(wb: Workbook, text: string, onlyWhenEmpty = fals
     out = setCell(out, sName, "A9", { v: c2 });
     out = setCell(out, sName, "A10", { v: c3 });
   }
-  return out;
+  // The name dark, the address light and small, on the first 4 sheets.
+  return withConsigneeLook(out);
 }
 
 /** What was typed in a Sheet1 cell, as text / as a number (a sum like =12*3 is worked out). */
@@ -142,12 +152,18 @@ function leftOutNote(left: { name: string; why: string }[]) {
 /** The reader's own message for a file it can't take (too big, wrong kind, empty), else `fallback`. */
 const fileError = (e: unknown, fallback: string) => (e instanceof Error && e.name === "LoadingFileError" ? e.message : fallback);
 
-export function LoadingEditor({ id, initial, parties }: Props) {
+export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
   const router = useRouter();
   // A "1 USD = RMB" rate cell from before goes: its rate is typed into the formulas, as on the user's files.
   // A saved loading opens with no item lines on the INVOICE / Packing List (the user, 2026-12-08:
   // lines the panel wrote there before are cleared) and the INVOICE's USD Amount showing ACT INV's.
-  const [doc, setDoc] = useState<Doc>(() => ({ ...initial, items: withKeys(initial.items), sheets: withoutPanelLines(withoutRateCell(initial.sheets ?? buildInvoiceSheets(initial), initial.usd_rate)) }));
+  const [doc, setDoc] = useState<Doc>(() => ({
+    ...initial,
+    items: withKeys(initial.items),
+    sheets: withoutPanelLines(withoutRateCell(initial.sheets ?? buildInvoiceSheets(initial), initial.usd_rate)),
+    increase_pct: typeof initial.sheets?.increasePct === "number" ? initial.sheets.increasePct : null,
+    line_pct: Object.fromEntries(Object.entries(initial.sheets?.linePct ?? {}).filter(([, v]) => typeof v === "number" && Number.isFinite(v))),
+  }));
   const [history, setHistory] = useState<{ past: Snapshot[]; future: Snapshot[] }>({ past: [], future: [] });
   // Tabs as in the files (Performa … C.O), then Sheet1, then the sheets added with +.
   const fileSheets = doc.sheets.sheets.filter((s) => FILE_SHEETS.includes(s.name));
@@ -213,6 +229,25 @@ export function LoadingEditor({ id, initial, parties }: Props) {
     for (const [k, v] of quote.book) m.set(k, { price: v.price, ref: v.ref, date: null });
     return m;
   }, [quote, priceHistory]);
+  // The prices the INVOICE's lines take (the quotations, then the previous loadings), read by commit().
+  const priceRefs = useMemo<PriceRefs>(() => ({ quotes: quoteRefs ?? null, loadings: priceHistory?.loadings ?? null }), [quoteRefs, priceHistory]);
+  const priceRefsRef = useRef(priceRefs);
+  useEffect(() => {
+    priceRefsRef.current = priceRefs;
+  }, [priceRefs]);
+  // New prices (or the loading just opened): the INVOICE's lines at the final prices, the Packing
+  // List's per container (set while rendering, as React suggests for state that follows other state).
+  const [syncedRefs, setSyncedRefs] = useState<PriceRefs | null>(null);
+  if (syncedRefs !== priceRefs) {
+    setSyncedRefs(priceRefs);
+    setDoc((d) => ({ ...d, sheets: syncSheetLines(d.sheets, d, priceRefs) }));
+  }
+  // Beside the INVOICE on the screen (not in the download): how each line's unit price (the final RMB price) was found.
+  const invoicePrices = useMemo(() => {
+    const { lines: invLines, average, used } = invoiceLines(sheet1.layout, priceRefs, doc.increase_pct, doc.line_pct);
+    return { byRow: new Map(invLines.map((l) => [l.rows[0], l])), average, used };
+  }, [sheet1.layout, priceRefs, doc.increase_pct, doc.line_pct]);
+  const invoiceRows = useMemo(() => invoiceLineRows(doc.sheets), [doc.sheets]);
   const sheet1RefCols = useMemo(() => {
     const heads = new Set(sheet1.layout.blocks.map((b) => b.headRow));
     const lookup = (map: Map<string, PriceRefEntry> | undefined, r: number) => {
@@ -250,10 +285,13 @@ export function LoadingEditor({ id, initial, parties }: Props) {
       let next = change(d);
       if (next !== d) {
         if (next.items !== d.items || next.containers !== d.containers) {
-          next = { ...next, sheets: syncInrSheet(syncSheetLines(next.sheets, next), next) };
+          next = { ...next, sheets: syncInrSheet(syncSheetLines(next.sheets, next, priceRefsRef.current), next) };
+        } else if (next.increase_pct !== d.increase_pct || next.line_pct !== d.line_pct) {
+          // A typed Increase %: the INVOICE's prices of the items with no quotation / previous loading follow it.
+          next = { ...next, sheets: syncSheetLines(next.sheets, next, priceRefsRef.current) };
         } else if (next.sheets !== d.sheets && rateOf(next.sheets) !== rateOf(d.sheets)) {
           // A new USD rate typed into ACT INV: the INVOICE's unit prices follow it.
-          next = { ...next, sheets: syncSheetLines(next.sheets, next) };
+          next = { ...next, sheets: syncSheetLines(next.sheets, next, priceRefsRef.current) };
         }
         // Another customer: Sheet2's tab takes its name.
         if (inrSheetOf(next.sheets) && inrSheetName(next) !== inrSheetName(d)) next = { ...next, sheets: syncInrSheet(next.sheets, next) };
@@ -262,6 +300,59 @@ export function LoadingEditor({ id, initial, parties }: Props) {
       return next;
     });
   }, []);
+  // The price columns beside the INVOICE (after commit(): a line's Diff % is typed through it).
+  const invoiceRefCols = useMemo(() => {
+    const first = Math.min(...invoiceRows.keys());
+    const head = Number.isFinite(first) ? first - 1 : -1;
+    const lineAt = (r: number) => {
+      const s1 = invoiceRows.get(r);
+      return s1 == null ? null : (invoicePrices.byRow.get(s1) ?? null);
+    };
+    const ref = (p: PriceRefEntryLike | null | undefined) =>
+      p ? { text: p.ref ? `¥${fmtMoney(p.price)} (${p.ref})` : `¥${fmtMoney(p.price)}`, title: [p.ref, p.date].filter(Boolean).join(" · ") || undefined } : null;
+    const pct = `${(invoicePrices.used * 100).toFixed(2)}%`;
+    const FROM = {
+      quote: "the quotation",
+      prev: "the previous loading",
+      average: doc.increase_pct != null ? `the list price + the typed increase (${pct})` : `the list price + the average difference (${pct})`,
+      typed: "the list price + this line's own %",
+    } as const;
+    // A line with no quotation / previous loading price: its Diff % can be typed (the user, 2026-12-18:
+    // "3.39 -> 3.5, the price changes"); emptied, it goes back to the others' %.
+    const setLinePct = (key: string, text: string) => {
+      const t = text.replace(/[%+\s,]/g, "");
+      const n = Number(t);
+      if (t && (!Number.isFinite(n) || n < -100 || n > 1000)) return toast.error("Type a % between -100 and 1000, e.g. 3.5");
+      commit((d) => {
+        const line_pct = { ...d.line_pct };
+        if (t) line_pct[key] = Math.round(n * 1e4) / 1e4;
+        else delete line_pct[key];
+        return { ...d, line_pct };
+      });
+    };
+    const diffCell = (r: number) => {
+      const l = lineAt(r);
+      const d = l?.diff;
+      if (d == null || !l) return null;
+      const text = `${d >= 0 ? "+" : ""}${(d * 100).toFixed(2)}%`;
+      const title = `Unit price ¥${fmtMoney(l.final ?? 0)} against the list price${l.from ? `, from ${FROM[l.from]}` : ""}`;
+      if (l.from !== "average" && l.from !== "typed") return { text, title };
+      const own = doc.line_pct[l.key];
+      return {
+        text,
+        title: l.from === "typed" ? `${title}. Empty it to go back to ${pct}` : `${title}. Type this line's own %`,
+        edit: { value: String(typeof own === "number" ? own : Math.round(d * 1e4) / 1e2), onCommit: (t: string) => setLinePct(l.key, t) },
+      };
+    };
+    const isHead = (r: number) => r === head;
+    return [
+      { col: 5, label: "List price", width: 100, headAt: isHead, cell: (r: number) => { const x = lineAt(r)?.list; return x == null ? null : { text: `¥${fmtMoney(x)}`, title: "Sheet1's RMB/PCS" }; } },
+      { col: 5, label: "Prev. loading", width: 130, headAt: isHead, cell: (r: number) => ref(lineAt(r)?.prev) },
+      { col: 5, label: "Quotation", width: 130, headAt: isHead, cell: (r: number) => ref(lineAt(r)?.quote) },
+      // No Final column (the user, 2026-12-18): the final price is the INVOICE's UNIT PRICE itself, in RMB.
+      { col: 5, label: "Diff %", width: 80, headAt: isHead, cell: diffCell },
+    ];
+  }, [invoiceRows, invoicePrices, doc.increase_pct, doc.line_pct, commit]);
   const undo = () => {
     const prev = history.past[history.past.length - 1];
     if (!prev) return;
@@ -282,7 +373,7 @@ export function LoadingEditor({ id, initial, parties }: Props) {
     fetchLiveRate("USD", "CNY")
       .then((fx) => {
         if (stale) return;
-        setDoc((d) => (rateOf(d.sheets) != null ? d : { ...d, usd_rate: fx.rate, sheets: syncSheetLines(withRate(d.sheets, fx.rate), { ...d, usd_rate: fx.rate }) }));
+        setDoc((d) => (rateOf(d.sheets) != null ? d : { ...d, usd_rate: fx.rate, sheets: syncSheetLines(withRate(d.sheets, fx.rate), { ...d, usd_rate: fx.rate }, priceRefsRef.current) }));
       })
       .catch(() => toast.message("No live USD rate right now: type it in the USD → RMB box."));
     return () => {
@@ -427,7 +518,7 @@ export function LoadingEditor({ id, initial, parties }: Props) {
     commit((cur) => {
       let next: Doc = { ...cur, party };
       if (d?.last && !id) {
-        next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items: next.items, sheets: next.sheets };
+        next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items: next.items, sheets: next.sheets, increase_pct: next.increase_pct, line_pct: next.line_pct };
         next.sheets = sheetsFrom(d, next);
       }
       return { ...next, items: price(next.items, quote?.book ?? null) };
@@ -553,14 +644,14 @@ export function LoadingEditor({ id, initial, parties }: Props) {
         if (fileSheets) {
           next.sheets = withoutRateCell(fileSheets, next.usd_rate ?? doc.usd_rate);
           if (resolvedConsignee) next.sheets = applyConsigneeToSheets(next.sheets, resolvedConsignee, true);
-          next.sheets = syncSheetLines(withContainers(next.sheets, next), next);
+          next.sheets = syncSheetLines(withContainers(next.sheets, next), next, priceRefsRef.current);
         } else if (!id) {
-          if (d?.last) next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items, sheets: next.sheets };
+          if (d?.last) next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items, sheets: next.sheets, increase_pct: next.increase_pct, line_pct: next.line_pct };
           if (!next.consignee.trim() && resolvedConsignee) next.consignee = resolvedConsignee;
           next.sheets = sheetsFrom(d, next, false);
           if (next.consignee.trim()) next.sheets = applyConsigneeToSheets(next.sheets, next.consignee, true);
         } else {
-          next.sheets = syncSheetLines(withContainers(next.sheets, next), next);
+          next.sheets = syncSheetLines(withContainers(next.sheets, next), next, priceRefsRef.current);
           if (resolvedConsignee) next.sheets = applyConsigneeToSheets(next.sheets, resolvedConsignee, true);
         }
         // The file's 总货值 is the USD Amount at the bottom, fixed (the user, 2026-12-08).
@@ -888,6 +979,41 @@ export function LoadingEditor({ id, initial, parties }: Props) {
     if (block >= 0 && doc.containers.length > 1) out.push({ label: `Delete container ${doc.containers[block]?.number || block + 1}`, danger: true, run: () => setToDelete(block) });
     return out;
   };
+  // The party's previous loading (before this one), worked out, for checking ACT INV's charges against it.
+  const prevLoading = defaults?.last ?? null;
+  const prevValue = useMemo(() => (prevLoading?.sheets ? evaluate(prevLoading.sheets, [sheet1Virtual(prevLoading)]) : null), [prevLoading]);
+  /**
+   * A charge of ACT INV selected, its name or its amount (the user, 2026-12-18: "when I select it,
+   * show the previous price and the current price, to check the halving", in a small card on the
+   * cell's side): the previous loading's amount for its containers, this loading's for its own.
+   * Only the charges the containers change (inland, loading, CO, insurance, other charges); not the
+   * commission, tax, freight formula or totals ("just the charges").
+   */
+  const actNote = (a: string): CellNote | null => {
+    const m = a.match(/^[BE](\d+)$/);
+    if (!m) return null;
+    const r = Number(m[1]);
+    if (r < 17) return null;
+    const act = doc.sheets.sheets.find((sh) => sh.name === ACT);
+    const label = String(act?.cells[`B${r}`]?.v ?? "").trim();
+    const now = value(ACT, `E${r}`);
+    if (!label || typeof now !== "number" || /TOTAL/i.test(label) || !containerCharge(label, act?.cells[`E${r}`])) return null;
+    const sign = doc.currency === "USD" ? "$" : "¥";
+    const money = (x: number) => `${x < 0 ? "−" : ""}${sign}${fmtMoney(Math.abs(x))}`;
+    const n = Math.max(1, doc.containers.length);
+    const at = prevLoading?.sheets ? sameChargeRow(prevLoading.sheets, label) : null;
+    const before = at != null && prevValue ? prevValue(ACT, `E${at}`) : null;
+    const nowRow = { label: `Now · ${n} cont.`, value: money(now), strong: true };
+    if (typeof before !== "number" || !prevLoading) return { title: label, rows: [nowRow], foot: "Not on the previous loading" };
+    const pn = Math.max(1, prevLoading.containers.length);
+    const ref = `${prevLoading.series}${prevLoading.loading_no}`;
+    const change = before !== 0 && Math.abs(now - before) > 0.005 ? ((now - before) / Math.abs(before)) * 100 : null;
+    return {
+      title: label,
+      rows: [{ label: `Previous ${ref} · ${pn} cont.`, value: money(before) }, nowRow],
+      foot: change == null ? "Same as the previous loading" : `${change > 0 ? "+" : "−"}${Math.abs(change).toFixed(2)}%${pn !== n ? ` (for ${n} instead of ${pn} cont.)` : ""}`,
+    };
+  };
   const sheet1Info = (a: string) => {
     const bind = sheet1.binds.get(a);
     if (bind?.k === "item") {
@@ -1024,7 +1150,7 @@ export function LoadingEditor({ id, initial, parties }: Props) {
    */
   const setUsdRate = (rate: number) => {
     if (!(rate > 0)) return toast.error("Type the USD → RMB rate (for example 6.66).");
-    commit((d) => ({ ...d, usd_rate: rate, sheets: syncSheetLines(withRate(d.sheets, rate), { ...d, usd_rate: rate }) }));
+    commit((d) => ({ ...d, usd_rate: rate, sheets: syncSheetLines(withRate(d.sheets, rate), { ...d, usd_rate: rate }, priceRefsRef.current) }));
   };
   const liveUsd = async () => {
     setBusy("rate");
@@ -1140,6 +1266,13 @@ export function LoadingEditor({ id, initial, parties }: Props) {
     else if (!doc.party.trim() && !known) partyRef.current = text.trim().toLowerCase();
   };
   const setInvoiceNo = (text: string) => commit((d) => ({ ...d, sheets: setCell(d.sheets, ACT, "D8", { v: text }) }));
+  // The shipping company on the letterhead (A1/A2 of Performa, ACT INV, INVOICE, Packing List): the one whose name is there.
+  const headKey = companyKey(letterheadName(doc.sheets));
+  const companyId = companies.find((c) => companyKey(c.name) === headKey)?.id ?? null;
+  const setCompany = (c: ShippingCompanyPick) => {
+    commit((d) => ({ ...d, sheets: withShippingCompany(d.sheets, c) }));
+    toast.success(`${c.name} is on the top of Performa, ACT INV, INVOICE and the Packing List.`);
+  };
   const ribbonFields = (
     <LoadingRibbonFields
       consignee={consigneeNow}
@@ -1158,6 +1291,14 @@ export function LoadingEditor({ id, initial, parties }: Props) {
       inrSheet={inrSheet ? inrSheet.name : null}
       onInrSheet={toggleInrSheet}
       inrSheetFor={inrSheetName(doc)}
+      companies={companies}
+      companyId={companyId}
+      onCompany={setCompany}
+      increase={
+        !onSheet1 && tabNames[activeTab] === "INVOICE"
+          ? { auto: invoicePrices.average * 100, value: doc.increase_pct, onCommit: (v) => commit((d) => (d.increase_pct === v ? d : { ...d, increase_pct: v })) }
+          : undefined
+      }
     />
   );
   const invoiceSheet = onSheet1 ? null : (doc.sheets.sheets.find((sh) => sh.name === tabNames[activeTab]) ?? null);
@@ -1243,6 +1384,8 @@ export function LoadingEditor({ id, initial, parties }: Props) {
             canRedo={history.future.length > 0}
             tabs={tabsBar}
             ribbonExtra={ribbonFields}
+            refCols={invoiceSheet.name === "INVOICE" && invoiceRows.size ? invoiceRefCols : undefined}
+            note={invoiceSheet.name === ACT ? actNote : undefined}
             fill
           />
         ) : (

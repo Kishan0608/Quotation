@@ -1,9 +1,10 @@
 "use client";
 
-import { ChevronDown, RefreshCw, UserRound } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Ship, UserRound } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import type { CustomerPick } from "@/lib/customers/schema";
+import { shortCompanyName, type ShippingCompanyPick } from "@/lib/shipping/schema";
 
 const BOX = "h-6 rounded border border-[#d0d0d0] bg-white px-2 text-[11.5px] text-[#262626] placeholder:text-[#888] outline-none transition-colors hover:border-[#b5b5b5] focus:border-[#217346] focus:ring-1 focus:ring-[#217346]";
 
@@ -307,6 +308,154 @@ function ConsigneeCombo({
   );
 }
 
+/**
+ * The shipping company on the letterhead: the box shows its short name (Yiwu, Cangzhou), the list
+ * that opens shows the full names and addresses (the user, 2026-12-18).
+ */
+function CompanyPicker({ companies, companyId, onCompany }: { companies: ShippingCompanyPick[]; companyId: string | null; onCompany: (c: ShippingCompanyPick) => void }) {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(-1);
+  const [at, setAt] = useState<{ top: number; left: number } | null>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const current = companies.find((c) => c.id === companyId) ?? null;
+
+  const place = () => {
+    const r = btn.current?.getBoundingClientRect();
+    if (r) setAt({ top: r.bottom + 4, left: Math.max(8, Math.min(r.left, window.innerWidth - 368)) });
+  };
+  const show = () => {
+    place();
+    setActive(Math.max(0, companies.findIndex((c) => c.id === companyId)));
+    setOpen(true);
+  };
+  const pick = (c: ShippingCompanyPick) => {
+    setOpen(false);
+    if (c.id !== companyId) onCompany(c);
+    btn.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => {
+      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false);
+    };
+    const move = () => {
+      const r = btn.current?.getBoundingClientRect();
+      if (r) setAt({ top: r.bottom + 4, left: Math.max(8, Math.min(r.left, window.innerWidth - 368)) });
+    };
+    document.addEventListener("mousedown", close);
+    window.addEventListener("scroll", move, true);
+    window.addEventListener("resize", move);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      window.removeEventListener("scroll", move, true);
+      window.removeEventListener("resize", move);
+    };
+  }, [open]);
+
+  return (
+    <div ref={wrap} className="relative flex max-w-[8.5rem] min-w-[5.5rem] flex-[1_1_7rem] flex-col gap-1 text-[10.5px] leading-none font-medium text-[#616161]">
+      <span>Shipping company</span>
+      <button
+        ref={btn}
+        type="button"
+        aria-label="Shipping company"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={current?.name ?? "Pick a company"}
+        onClick={() => (open ? setOpen(false) : show())}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (!open) {
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              show();
+            }
+            return;
+          }
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setActive((a) => (a + (e.key === "ArrowDown" ? 1 : companies.length - 1)) % companies.length);
+          } else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            if (companies[active]) pick(companies[active]);
+          } else if (e.key === "Escape" || e.key === "Tab") {
+            if (e.key === "Escape") e.preventDefault();
+            setOpen(false);
+          }
+        }}
+        className={cn(BOX, "flex w-full items-center gap-1 pr-1 text-left")}
+      >
+        <span className={cn("min-w-0 flex-1 truncate", !current && "text-[#888]")}>{current ? shortCompanyName(current.name, companies) : "Pick a company"}</span>
+        <ChevronDown className={cn("size-3.5 shrink-0 text-[#666] transition-transform", open && "rotate-180")} />
+      </button>
+      {open && at ? (
+        <div role="listbox" aria-label="Shipping company" className="fixed z-50 w-88 overflow-auto rounded-lg border border-slate-200 bg-white py-1 text-left shadow-lg" style={{ top: at.top, left: at.left }}>
+          {companies.map((c, i) => (
+            <button
+              key={c.id}
+              type="button"
+              role="option"
+              aria-selected={c.id === companyId}
+              onClick={() => pick(c)}
+              onMouseEnter={() => setActive(i)}
+              className={cn("flex w-full items-start gap-2 px-3 py-1.5 text-left text-xs", i === active ? "bg-brand-50" : "hover:bg-slate-50")}
+            >
+              <Ship className="mt-0.5 size-3.5 shrink-0 text-slate-400" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium text-slate-900">{c.name}</span>
+                {c.address ? <span className="block truncate text-[11px] text-slate-500">{c.address}</span> : null}
+              </span>
+              {c.id === companyId ? <Check className="mt-0.5 size-3.5 shrink-0 text-brand-600" /> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const pctText = (x: number) => String(Math.round(x * 100) / 100);
+
+/**
+ * Increase %: how much the INVOICE raises the list price of the items with no quotation or previous
+ * loading price (the user, 2026-12-18). Empty, it is the average of the other items' differences
+ * (shown greyed in the box); a % typed there is used instead; the button goes back to the average.
+ */
+function IncreaseBox({ auto, value, onCommit }: { auto: number; value: number | null; onCommit: (pct: number | null) => void }) {
+  return (
+    <div className="flex shrink-0 flex-col gap-1 text-[10.5px] leading-none font-medium text-[#616161]">
+      <span title="The price increase on the INVOICE for items with no quotation or previous loading price">Increase %</span>
+      <span className="flex items-center gap-1">
+        <RibbonText
+          key={`inc:${value ?? ""}`}
+          label=""
+          value={value == null ? "" : pctText(value)}
+          onCommit={(v) => {
+            const t = v.replace(/[%\s,]/g, "");
+            if (!t) return onCommit(null);
+            const n = Number(t);
+            if (Number.isFinite(n) && n >= -100 && n <= 1000) onCommit(n);
+          }}
+          width="w-16"
+          placeholder={`${pctText(auto)} avg`}
+        />
+        <button
+          type="button"
+          onClick={() => onCommit(null)}
+          disabled={value == null}
+          title={`Back to the average of the others (${pctText(auto)}%)`}
+          aria-label="Back to the average"
+          className="grid size-6 place-items-center rounded border border-[#d0d0d0] bg-white text-[#444] transition-colors hover:border-[#217346] hover:text-[#217346] disabled:opacity-40"
+        >
+          <RefreshCw className="size-3.5" />
+        </button>
+      </span>
+    </div>
+  );
+}
+
 type Props = {
   consignee: string;
   invoiceNo: string;
@@ -329,6 +478,16 @@ type Props = {
   onInrSheet: (on: boolean) => void;
   /** The name a new Sheet2 gets (the customer). */
   inrSheetFor: string;
+  /** The shipping companies (Masters); picking one puts its name and address on the letterhead of the first 4 sheets. */
+  companies?: ShippingCompanyPick[];
+  /** The company now on the letterhead (matched by name), or null. */
+  companyId?: string | null;
+  onCompany?: (company: ShippingCompanyPick) => void;
+  /**
+   * The INVOICE's price increase for the items with no quotation / previous loading price (shown on
+   * the INVOICE tab): `auto` = the average of the others (%), `value` = the % typed (null = auto).
+   */
+  increase?: { auto: number; value: number | null; onCommit: (pct: number | null) => void };
   /** More boxes after these (the quotation search). */
   children?: ReactNode;
 };
@@ -354,10 +513,15 @@ export function LoadingRibbonFields({
   inrSheet,
   onInrSheet,
   inrSheetFor,
+  companies,
+  companyId,
+  onCompany,
+  increase,
   children,
 }: Props) {
   return (
     <>
+      {companies && companies.length > 0 && onCompany ? <CompanyPicker companies={companies} companyId={companyId ?? null} onCompany={onCompany} /> : null}
       <ConsigneeCombo key={`c:${consignee}`} value={consignee} consignees={consignees} onCommit={onConsignee} />
       {/* The boxes take the room left in the ribbon (each down to a smallest size), so nothing runs past its edge. */}
       <RibbonText key={`i:${invoiceNo}`} label="Invoice no." value={invoiceNo} onCommit={onInvoiceNo} width="w-full" wrap="min-w-[6rem] max-w-[9rem] flex-[1_1_9rem]" placeholder="CSL 2026-27/300" />
@@ -379,6 +543,7 @@ export function LoadingRibbonFields({
           }}
         />
       </div>
+      {increase ? <IncreaseBox {...increase} /> : null}
       {children ? <div className="flex max-w-[8rem] min-w-[4.5rem] flex-[1_1_7rem] flex-col gap-1 text-[10.5px] leading-none font-medium text-[#616161]">Quotation{children}</div> : null}
     </>
   );

@@ -110,6 +110,13 @@ export const workbookSchema = z.object({
     )
     .min(1)
     .max(20, "At most 20 sheets"),
+  /** The INVOICE's typed price increase, % (null = the average of the others). */
+  increasePct: z.number().min(-100).max(1000).nullable().optional(),
+  /** A line's own % (its Diff % typed on the screen), by line key. */
+  linePct: z
+    .record(z.string().min(1).max(300), z.number().min(-100).max(1000))
+    .refine((o) => Object.keys(o).length <= 2000, "Too many line %")
+    .optional(),
 });
 
 export const loadingSchema = z.object({

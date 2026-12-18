@@ -13,14 +13,17 @@ type ModalProps = {
   children: ReactNode;
   footer?: ReactNode;
   size?: "sm" | "md" | "lg" | "xl" | "2xl" | "full";
-  variant?: "center" | "drawer";
   /** Prevent closing with Esc / backdrop (e.g. while saving). */
   locked?: boolean;
 };
 
 const SIZES = { sm: "max-w-md", md: "max-w-lg", lg: "max-w-2xl", xl: "max-w-4xl", "2xl": "max-w-6xl", full: "max-w-[1440px]" };
 
-export function Modal({ open, onClose, title, description, children, footer, size = "md", variant = "center", locked }: ModalProps) {
+/**
+ * Every pop-up of the panel, in the middle of the screen with round corners (the user, 2026-12-18:
+ * the forms that came in from the right side now open in the centre too).
+ */
+export function Modal({ open, onClose, title, description, children, footer, size = "md", locked }: ModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -47,31 +50,21 @@ export function Modal({ open, onClose, title, description, children, footer, siz
       onClick={(e) => {
         if (e.target === ref.current && !locked) onClose();
       }}
-      className={cn(
-        "bg-transparent p-0 text-slate-900 backdrop:animate-fade-in open:flex",
-        variant === "drawer"
-          ? "m-0 ml-auto h-dvh max-h-dvh w-full max-w-none sm:max-w-xl"
-          : cn("m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)]", SIZES[size]),
-      )}
+      className={cn("m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] bg-transparent p-0 text-slate-900 backdrop:animate-fade-in open:flex", SIZES[size])}
     >
       {open ? (
-        <div
-          className={cn(
-            "flex w-full flex-col overflow-hidden bg-white shadow-pop",
-            variant === "drawer" ? "h-full animate-slide-in-right" : "max-h-[calc(100dvh-2rem)] animate-scale-in rounded-xl",
-          )}
-        >
-          <header className="flex items-start justify-between gap-4 border-b border-slate-100 px-5 py-4">
+        <div className="flex max-h-[calc(100dvh-2rem)] w-full animate-scale-in flex-col overflow-hidden rounded-2xl bg-white shadow-pop ring-1 ring-slate-900/5">
+          <header className="flex items-start justify-between gap-4 border-b border-slate-100 px-6 pt-5 pb-4">
             <div className="min-w-0">
-              <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-              {description ? <p className="mt-0.5 text-sm text-slate-500">{description}</p> : null}
+              <h2 className="truncate text-[15px] leading-6 font-semibold text-slate-900">{title}</h2>
+              {description ? <p className="mt-0.5 truncate text-sm text-slate-500">{description}</p> : null}
             </div>
-            <Button variant="ghost" size="icon-sm" onClick={onClose} disabled={locked} aria-label="Close">
+            <Button variant="ghost" size="icon-sm" onClick={onClose} disabled={locked} aria-label="Close" className="-mt-0.5 -mr-2 rounded-full">
               <X />
             </Button>
           </header>
-          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
-          {footer ? <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-3">{footer}</footer> : null}
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+          {footer ? <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-slate-50/80 px-6 py-3.5">{footer}</footer> : null}
         </div>
       ) : null}
     </dialog>

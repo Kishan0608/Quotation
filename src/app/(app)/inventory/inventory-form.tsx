@@ -80,7 +80,7 @@ export function InventoryForm({ mode, baseCurrency, onClose, onSaved }: Props) {
   return (
     <Modal
       open
-      variant="drawer"
+      size="lg"
       onClose={onClose}
       locked={saving}
       title={title}
