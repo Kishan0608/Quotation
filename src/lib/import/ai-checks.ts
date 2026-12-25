@@ -2,6 +2,7 @@ import type { PickerItem } from "@/lib/inventory/types";
 import { parseNpsValue } from "@/lib/pipe/sizes";
 import { itemNps } from "./ai-prompt";
 import { normalizeName, orderText, pipeSize, seamlessDiffers, seamlessOf, seamlessWords } from "./match";
+import { materialOf } from "./trade-words";
 
 /** What a line asks for, as the AI read it. */
 /** A line as the checks read it; `note` is the customer's own note ("B CLASS" from a heading). */
@@ -46,8 +47,6 @@ function flangeOf(text: string) {
   return { type, face };
 }
 
-const STAINLESS = /STAINLESS|\bSS\b|\bSS\s*\d{3}|\b[FP]?3(04|16|21|47)L?H?\b|\bTP\s*3\d\d|\bA182\s*F3|\bA312\b|\bA403\b|DUPLEX/;
-
 export const centricOf = (t: string) => (/\bE?CC?ENTRIC\b|\bECC\b/.test(t.toUpperCase()) ? "ECCENTRIC" : /\bCONC?(ENTRIC)?\b/.test(t.toUpperCase()) ? "CONCENTRIC" : null);
 
 const mmLength = (t: string | null) => t?.trim().match(/^(\d+(?:\.\d+)?)\s*MM$/i)?.[1] ?? null;
@@ -66,7 +65,7 @@ function onlyASize(source: string) {
 
 /**
  * Why an inventory item is not what a line asks for, from what both say outright: the nominal size,
- * the wall, the kind, a flange's class, type and facing, stainless steel, seamless, a reducer's type
+ * the wall, the kind, a flange's class, type and facing, the steel, seamless, a reducer's type
  * and a length in mm. Null when nothing disagrees (what neither says is left to the AI).
  */
 export function conflict(asked: Asked, item: PickerItem): string | null {
@@ -115,7 +114,10 @@ export function conflict(asked: Asked, item: PickerItem): string | null {
     if (a.face && b.face && a.face !== b.face) return `the file asks for ${a.face}, the item is ${b.face}`;
   }
 
-  if (STAINLESS.test(asked.source.toUpperCase()) && !STAINLESS.test(`${name} ${note}`.toUpperCase())) return "the file asks for stainless steel, the item doesn't say so";
+  // Another steel is another item, whichever of the two says it: stainless, an alloy, low temperature, high yield.
+  const steelWanted = materialOf(`${asked.source} ${asked.note ?? ""}`);
+  const steelHas = materialOf(`${name} ${note}`);
+  if (steelWanted !== steelHas) return steelWanted ? `the file asks for ${steelWanted}, the item ${steelHas ? `is ${steelHas}` : "doesn't say so"}` : `the item is ${steelHas}, the file doesn't say so`;
 
   // "2"XSCH40（SMLS）" is not the plain 2"XSCH40 (the user, 2026-12-12), and "NOT SEAMLESS" not a SMLS one.
   const seamlessWanted = seamlessOf(`${asked.source} ${asked.note ?? ""}`);

@@ -94,3 +94,43 @@ export function mergeLoadingSheets(sheets: LoadingSheet[]): { sheet: MergedSheet
     skipped,
   };
 }
+
+const REVISED = /\(?\bREV(?:ISED)?\b[\s_-]*(\d*)\)?|副本|\(\d+\)|\bCOPY\b/gi;
+/** The name without its REVISED / copy marks, so a revised file's name is the first one's. */
+const plainName = (name: string) => name.toUpperCase().replace(/_/g, " ").replace(/\.[A-Z]+$/, "").replace(REVISED, "").replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\b0+(?=\d)/g, "").trim();
+/** 0 for the first file, 1 for REVISED, 2 for REVISED 2 ... */
+const revisionOf = (name: string) => {
+  const m = /\bREV(?:ISED)?\b[\s_-]*(\d{1,2}(?!\d))?/i.exec(name.replace(/_/g, " "));
+  return m ? Number(m[1] || 1) : 0;
+};
+
+export type NamedSheet = { name: string; sheet: LoadingSheet; modified?: number };
+
+/** Two files of one loading that are versions of the same list (FPP295, then FPP295 REVISED), not a file per container. */
+function sameList(a: NamedSheet, b: NamedSheet): boolean {
+  if ((revisionOf(a.name) || revisionOf(b.name)) && plainName(a.name) === plainName(b.name)) return true;
+  const numbers = (s: LoadingSheet) => s.containers.map((c) => c.number.replace(/\s+/g, "").toUpperCase()).filter(Boolean);
+  const [na, nb] = [numbers(a.sheet), numbers(b.sheet)];
+  if (na.length && nb.length) return na.some((n) => nb.includes(n));
+  // A list without container numbers: most of its lines are the other's.
+  const lines = (s: LoadingSheet) => s.items.map((i) => `${i.description}|${i.qty}`);
+  const [la, lb] = [lines(a.sheet), new Set(lines(b.sheet))];
+  return la.length > 0 && la.filter((l) => lb.has(l)).length >= 0.7 * Math.max(la.length, b.sheet.items.length);
+}
+
+/**
+ * Of files that are versions of the same list only the newest counts (adding a REVISED file to its
+ * first one would double the goods): the highest REVISED, then the file changed last.
+ * `older`: the indexes left out, each with the index of the file used in its place.
+ */
+export function newestVersions(files: NamedSheet[]): { kept: number[]; older: { index: number; by: number }[] } {
+  const rank = files.map((_, i) => i).sort((x, y) => revisionOf(files[y].name) - revisionOf(files[x].name) || (files[y].modified ?? 0) - (files[x].modified ?? 0) || x - y);
+  const kept: number[] = [];
+  const older: { index: number; by: number }[] = [];
+  for (const i of rank) {
+    const by = kept.find((k) => sameList(files[k], files[i]));
+    if (by == null) kept.push(i);
+    else older.push({ index: i, by });
+  }
+  return { kept: kept.sort((x, y) => x - y), older: older.sort((x, y) => x.index - y.index) };
+}

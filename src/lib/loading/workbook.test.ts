@@ -42,7 +42,7 @@ describe("formulas as Excel works them out", () => {
     assert.deepEqual(typedCell("5,000"), { v: 5000, s: undefined });
     assert.deepEqual(typedCell("D/A 90 DAYS"), { v: "D/A 90 DAYS", s: undefined });
     assert.equal(display(126393.3, "#,##0.00"), "126,393.30");
-    assert.equal(display(-0.3, "0.00_);[Red]\\(0.00\\)"), "-0.30");
+    assert.equal(display(-0.3, "0.00_);[Red]\\(0.00\\)"), "(0.30)", "as Excel shows it in the downloaded file");
     assert.equal(display("2026-10-15", "d-mmm-yy"), "15-Oct-26");
   });
 });

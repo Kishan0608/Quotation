@@ -9,6 +9,7 @@ import { listLoadings, loadingSummary, parseLoadingFilters } from "@/lib/data/lo
 import { pageOrLast } from "@/lib/data/paging";
 import { DEFAULT_SERIES } from "@/lib/loading/code";
 import { createClient } from "@/lib/supabase/server";
+import { BulkUpload } from "./bulk-upload";
 import { ImportOldLoadings } from "./import-old";
 import { LoadingsList } from "./loadings-list";
 
@@ -30,6 +31,7 @@ export default async function LoadingsPage({ searchParams }: PageProps<"/loading
         }
         actions={
           <>
+            <BulkUpload />
             <ImportOldLoadings />
             <ButtonLink href="/loadings/new" data-shortcut="n" aria-keyshortcuts="N">
               <Truck /> New loading
@@ -37,7 +39,7 @@ export default async function LoadingsPage({ searchParams }: PageProps<"/loading
           </>
         }
       />
-      <LoadingsList rows={list.rows} total={list.total} filters={filters} loadError={list.error ? dbErrorMessage(list.error, "Could not load the loadings.") : null} />
+      <LoadingsList rows={list.rows} total={list.total} filters={filters} verifiedReady={list.verifiedReady} loadError={list.error ? dbErrorMessage(list.error, "Could not load the loadings.") : null} />
     </>
   );
 }

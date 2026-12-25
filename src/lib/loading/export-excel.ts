@@ -16,14 +16,18 @@ const edge = (b?: Border) => (b ? { style: b } : undefined);
 
 function applyStyle(c: Cell, s: CellStyle | undefined) {
   if (!s) return;
+  // The cells of a merged area share one style in ExcelJS: without its own, a border under "E.&.O.E"
+  // took that cell's font and centring away in the file.
+  c.style = {};
   const f: Partial<Font> = {};
-  if (s.font) f.name = s.font;
-  if (s.size) f.size = s.size;
+  // Always a name and a size (Calibri 11, as the panel shows it): Excel picks its own for a font without them.
+  f.name = s.font ?? "Calibri";
+  f.size = s.size ?? 11;
   if (s.b) f.bold = true;
   if (s.i) f.italic = true;
   if (s.u) f.underline = s.u === "double" ? "double" : true;
   if (s.color) f.color = { argb: argb(s.color) };
-  if (Object.keys(f).length) c.font = f;
+  c.font = f;
   c.alignment = {
     ...(s.h ? { horizontal: s.h } : {}),
     vertical: s.v ?? "middle",
@@ -41,6 +45,9 @@ function applyStyle(c: Cell, s: CellStyle | undefined) {
   if (Object.keys(border).length) c.border = border;
 }
 
+/** A formula that only shows another cell: ='ACT INV'!D10 */
+const SHOWS_CELL = /^=\s*((?:'[^']+'|[A-Za-z0-9_.]+)!\$?[A-Z]{1,3}\$?\d{1,6})\s*$/;
+
 /** One invoice sheet as the user left it on the screen. */
 function writeSheet(ws: Worksheet, sheet: WbSheet, value: (sheet: string, a: string) => unknown, names: Parameters<typeof resolveNames>[1], page = true) {
   ws.columns = sheet.widths.map((width) => ({ width }));
@@ -52,7 +59,10 @@ function writeSheet(ws: Worksheet, sheet: WbSheet, value: (sheet: string, a: str
     if (cell.f) {
       const v = value(sheet.name, a);
       const result = isErr(v) ? undefined : typeof v === "number" || typeof v === "string" ? v : undefined;
-      c.value = { formula: resolveNames(cell.f, names).replace(/^=/, ""), ...(result !== undefined ? { result } : {}) } as Cell["value"];
+      // Excel shows 0 for an empty cell it points to (Payment Term, Terms ...); the panel shows
+      // nothing, and so must the file. Typed in later, the text comes through.
+      const ref = v == null || v === "" ? cell.f.match(SHOWS_CELL)?.[1] : undefined;
+      c.value = { formula: ref ? `IF(${ref}="","",${ref})` : resolveNames(cell.f, names).replace(/^=/, ""), ...(result !== undefined ? { result } : {}) } as Cell["value"];
     } else if (cell.v != null && cell.v !== "") {
       c.value = typeof cell.v === "string" && /mmm/i.test(cell.s?.fmt ?? "") && /^\d{4}-\d{2}-\d{2}$/.test(cell.v) ? new Date(`${cell.v}T00:00:00Z`) : cell.v;
     }

@@ -1,11 +1,12 @@
 "use client";
 
 import { ArrowDownToLine, ArrowLeftToLine, ArrowRightToLine, ArrowUpToLine, GripVertical, Plus, Redo2, TableColumnsSplit, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useRef, useState, type ClipboardEvent, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ItemSuggestList, useItemSuggestions } from "@/components/quotation/item-suggest";
 import { RibbonGroup, SheetRibbon } from "@/components/quotation/sheet-ribbon";
 import { cn } from "@/lib/cn";
+import { useLocalStorage, writeLocalStorage } from "@/lib/use-local-storage";
 import type { PickerItem } from "@/lib/inventory/types";
 import { borderArea, copyArea, formatArea, mergeArea, pasteClip, shiftSheet, type Area, type Clip, type Shift } from "@/lib/loading/sheet-ops";
 import { selectionStats, statText } from "@/lib/loading/status-bar";
@@ -16,7 +17,12 @@ import type { CellFmt } from "@/lib/quotation/types";
 const ACCENT = "#217346";
 const FONT: CSSProperties = { fontFamily: 'Calibri, Carlito, "Segoe UI", Arial, sans-serif', fontSize: 13 };
 const ROW_HEAD = 40;
+/** The reference columns' widths, remembered on this computer (they are not part of the file). */
+const REF_WIDTHS_KEY = "qp.loading-ref-widths";
+const MIN_COL = 24;
 const px = (excelWidth: number | undefined) => Math.round((excelWidth ?? 9.1) * 7 + 5);
+/** A width on the screen as Excel counts it (the reverse of px). */
+const excelWidth = (w: number) => Math.round(Math.min(255, Math.max(0, (w - 5) / 7)) * 100) / 100;
 const rowPx = (pt: number | undefined) => Math.round((pt ?? 15) * (4 / 3));
 
 /** "15/10/2026", "15-10-2026", "2026-10-15", "15-Oct-26" -> "2026-10-15" (for a date cell). */
@@ -46,7 +52,8 @@ function edgeShadows(side: "t" | "b" | "l" | "r", b?: Border): string[] {
 function cellCss(s: CellStyle | undefined, numeric: boolean): CSSProperties {
   return {
     // The cell's own font, as in Excel (the user, 2026-12-18: the sheets look as the downloaded file).
-    fontFamily: s?.font ? `"${s.font}", ${FONT.fontFamily}` : FONT.fontFamily,
+    // A font this computer lacks ("Bangle") shows as Arial, as Excel shows it.
+    fontFamily: s?.font ? `"${s.font}", ${/^(calibri|carlito)$/i.test(s.font) ? FONT.fontFamily : "Arial, sans-serif"}` : FONT.fontFamily,
     fontSize: s?.size ? Math.round(s.size * (4 / 3) * 10) / 10 : 14.7,
     fontWeight: s?.b ? 700 : 400,
     fontStyle: s?.i ? "italic" : undefined,
@@ -237,6 +244,8 @@ type Props = {
   refCols?: RefCol[];
   /** The user dragged a reference column before sheet column `before` (null: back to its place). */
   onMoveRefCol?: (label: string, before: number | null) => void;
+  /** Columns made wider or narrower by their heading's edge (sheet column -> Excel width). */
+  onWidths?: (widths: Record<number, number>) => void;
 };
 
 /** The card beside the selected cell: a title, label / amount rows (`strong`: the one that counts), a line under them. */
@@ -346,6 +355,23 @@ function RefEditCell({ text, title, edit }: { text: string; title?: string; edit
     />
   );
 }
+/** The two edges of heading k to drag: its right one, and the left one (the column before it). */
+function ColEdges({ k, can, onStart, onFit }: { k: number; can: (k: number) => boolean; onStart: (k: number, e: ReactMouseEvent) => void; onFit: (k: number) => void }) {
+  return [k, k - 1].filter(can).map((n) => (
+    <span
+      key={n}
+      role="separator"
+      aria-orientation="vertical"
+      onMouseDown={(e) => onStart(n, e)}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onFit(n);
+      }}
+      className={cn("absolute top-0 z-10 h-full w-[5px] cursor-col-resize hover:bg-[#217346]/40", n === k ? "right-0" : "left-0")}
+    />
+  ));
+}
+
 /** A column on the screen: a sheet column, or a reference column standing before sheet column c. */
 type ShownCol = { c: number; rc?: RefCol };
 
@@ -355,7 +381,7 @@ type Pos = { c: number; r: number };
 type Editing = { value: string; via: "cell" | "bar" };
 
 /** One sheet, typed into like Excel: values, formulas (=E16*0.02), the formula bar and the Home ribbon. */
-export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells, onChange, locked, onUndo, onRedo, canUndo = true, canRedo = true, tabs, menu, mark, info, note, fill = false, ribbonExtra, suggestAt, onPickItem, suggestNextCol, refCols, onMoveRefCol }: Props) {
+export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells, onChange, locked, onUndo, onRedo, canUndo = true, canRedo = true, tabs, menu, mark, info, note, fill = false, ribbonExtra, suggestAt, onPickItem, suggestNextCol, refCols, onMoveRefCol, onWidths }: Props) {
   // A reference column being dragged, and where it would go (before this sheet column).
   const [dragRef, setDragRef] = useState<string | null>(null);
   const [dropAt, setDropAt] = useState<number | null>(null);
@@ -428,7 +454,8 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
   }, []);
   let fillCols = 0;
   for (let w = ROW_HEAD; w < area.w && fillCols < 60; fillCols++) w += px(sheet.widths[fillCols]);
-  const rows = Math.max(sheet.rows, Math.ceil(area.h / 20) + 2, ...Object.keys(sheet.cells).map((a) => Number(a.replace(/^[A-Z]+/, "")) + 3));
+  // Like Excel: empty rows fill the screen and below, so the sheet scrolls even when empty (the user, 2026-12-19).
+  const rows = Math.max(sheet.rows, Math.ceil(area.h / 20) + 20, ...Object.keys(sheet.cells).map((a) => Number(a.replace(/^[A-Z]+/, "")) + 20));
   const cols = Math.max(sheet.cols, fillCols);
   const widths = Array.from({ length: cols }, (_, c) => px(sheet.widths[c]));
   // The columns as shown: the reference columns stand between the sheet's, where the user put them
@@ -443,7 +470,88 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
     for (const rc of refsBefore.get(c) ?? []) shownCols.push({ c, rc });
     if (c < cols) shownCols.push({ c });
   }
-  const shownWidth = (d: ShownCol) => (d.rc ? d.rc.width : widths[d.c]);
+  const refWidthsRaw = useLocalStorage(REF_WIDTHS_KEY);
+  const refWidths = useMemo<Record<string, number>>(() => {
+    try {
+      const saved = JSON.parse(refWidthsRaw ?? "{}");
+      return saved && typeof saved === "object" ? saved : {};
+    } catch {
+      return {};
+    }
+  }, [refWidthsRaw]);
+  const shownWidth = (d: ShownCol) => (d.rc ? (refWidths[d.rc.label] ?? d.rc.width) : widths[d.c]);
+  // ---- Column widths: drag a heading's right edge, double-click it to fit the text, as in Excel
+  // (the user, 2026-12-25). With whole columns selected all of them take the width.
+  const saveWidth = (d: ShownCol, w: number | ((c: number) => number | null)) => {
+    if (d.rc) {
+      if (typeof w === "number") writeLocalStorage(REF_WIDTHS_KEY, JSON.stringify({ ...refWidths, [d.rc.label]: w }));
+      return;
+    }
+    const [c1, c2] = [Math.min(sel.c, anchor.c), Math.max(sel.c, anchor.c)];
+    const whole = Math.min(sel.r, anchor.r) === 1 && Math.max(sel.r, anchor.r) >= rows && d.c >= c1 && d.c <= c2;
+    const next: Record<number, number> = {};
+    for (let c = whole ? c1 : d.c; c <= (whole ? c2 : d.c); c++) {
+      const to = typeof w === "number" ? w : w(c);
+      if (to != null && to !== widths[c]) next[c] = excelWidth(to);
+    }
+    if (Object.keys(next).length) onWidths?.(next);
+  };
+  const startResize = (k: number, e: ReactMouseEvent) => {
+    // Not a selection, and not the drag that moves a reference column.
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    commitEdit();
+    const d = shownCols[k];
+    const table = gridRef.current?.querySelector("table");
+    const col = table?.querySelectorAll("col")[k + 1];
+    if (!table || !col) return;
+    const from = shownWidth(d);
+    const total = ROW_HEAD + shownCols.reduce((s, x) => s + shownWidth(x), 0);
+    const startX = e.clientX;
+    let last = from;
+    // Only the table's own widths move while dragging; the sheet takes the width at the end.
+    const show = (w: number) => {
+      col.style.width = `${w}px`;
+      table.style.width = `${total + w - from}px`;
+    };
+    const move = (ev: globalThis.MouseEvent) => {
+      last = Math.min(px(255), Math.max(MIN_COL, Math.round(from + ev.clientX - startX)));
+      show(last);
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      document.body.style.removeProperty("cursor");
+      if (last === from) return;
+      show(from); // as React drew it; the new width comes with the sheet
+      saveWidth(d, last);
+    };
+    document.body.style.setProperty("cursor", "col-resize");
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  /** The width the column's longest text needs (merged and wrapped cells aside); null: an empty column. */
+  const textWidth = (c: number): number | null => {
+    let most = 0;
+    const range = document.createRange();
+    for (const td of gridRef.current?.querySelectorAll<HTMLTableCellElement>("td[data-a]") ?? []) {
+      const p = td.dataset.a!.match(/^([A-Z]+)/)![1];
+      const box = td.firstElementChild;
+      if (p !== colName(c) || td.colSpan > 1 || !box?.textContent || box.classList.contains("whitespace-normal")) continue;
+      range.selectNodeContents(box);
+      most = Math.max(most, range.getBoundingClientRect().width);
+    }
+    return most ? Math.min(px(255), Math.max(MIN_COL, Math.ceil(most) + 12)) : null;
+  };
+  const fitWidth = (k: number) => {
+    const d = shownCols[k];
+    if (!d.rc) return saveWidth(d, textWidth);
+    const rest = { ...refWidths };
+    delete rest[d.rc.label];
+    writeLocalStorage(REF_WIDTHS_KEY, JSON.stringify(rest));
+  };
+  const canResize = (k: number) => k >= 0 && Boolean(shownCols[k].rc || onWidths);
   /** Reference columns between sheet columns c1 and c2 (a merged cell over them spans them too). */
   const refsInside = (c1: number, c2: number) => {
     let n = 0;
@@ -1024,7 +1132,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                 title="Select all"
                 className="sticky top-0 left-0 z-[70] cursor-pointer border-r border-b border-[#c8c8c8] bg-[#f3f3f3]"
               />
-              {shownCols.map(({ c, rc }) => {
+              {shownCols.map(({ c, rc }, k) => {
                 if (rc) {
                   // A reference column: dragged by its heading next to any column, only on the screen.
                   return (
@@ -1063,6 +1171,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                         {onMoveRefCol ? <GripVertical className="size-3 shrink-0 text-[#94a3b8]" aria-hidden /> : null}
                         {rc.label}
                       </span>
+                      <ColEdges k={k} can={canResize} onStart={startResize} onFit={fitWidth} />
                     </th>
                   );
                 }
@@ -1097,6 +1206,7 @@ export function WorkbookGrid({ sheet, value, showFormula, storeFormula, onCells,
                     )}
                   >
                     {colName(c)}
+                    <ColEdges k={k} can={canResize} onStart={startResize} onFit={fitWidth} />
                   </th>
                 );
               })}

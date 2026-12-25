@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { codeInTitle, loadingCode, parseLoadingCode, titleWithCode } from "./code";
+import { codeInTitle, loadingCode, parseLoadingCode, shortRef, titleWithCode } from "./code";
 
 describe("a loading's name: series + number", () => {
   it("is typed as FPP300, fpp 300 or another series; a bare number keeps the series", () => {
@@ -21,5 +21,12 @@ describe("a loading's name: series + number", () => {
     assert.equal(titleWithCode("FPP1", "SKL5"), "SKL5");
     assert.equal(titleWithCode("DEEPAK 3TH SHIPMENT", "FPP300"), "FPP300 DEEPAK 3TH SHIPMENT");
     assert.equal(titleWithCode("", "FPP300"), "FPP300");
+  });
+});
+
+describe("a price column names only the quotation's number", () => {
+  it("out of a file's name, a saved quotation or a loading", () => {
+    const cases = { "FPP316 NOIDA 2026-12-19(1)": "FPP316", "Copy of FPP210 MJ 2026-8-16": "FPP210", "289 B18": "289", "QT-2026-0006": "QT-2026-0006", FPP300: "FPP300", Uploaded: "Uploaded", "WhatsApp Image from customer": "", "": "" };
+    for (const [name, no] of Object.entries(cases)) assert.equal(shortRef(name), no, name);
   });
 });

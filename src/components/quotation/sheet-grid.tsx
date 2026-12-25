@@ -399,10 +399,6 @@ export function SheetGrid({
       return {};
     }
   }, [widthsRaw]);
-  const [resizing, setResizing] = useState<{
-    id: string;
-    width: number;
-  } | null>(null);
   const extras = header.extra_columns;
   const hidden = header.hidden_columns;
   const titles = header.column_titles;
@@ -436,10 +432,9 @@ export function SheetGrid({
     }
     return list.map((c) => ({
       ...c,
-      width:
-        resizing?.id === c.id ? resizing.width : (savedWidths[c.id] ?? c.width),
+      width: savedWidths[c.id] ?? c.width,
     }));
-  }, [baseCurrency, extras, hidden, titles, savedWidths, resizing, priceHistory]);
+  }, [baseCurrency, extras, hidden, titles, savedWidths, priceHistory]);
   const lastRealCol = cols.length - 1;
   const letterOf = (id: BuiltinId) => {
     const i = cols.findIndex((c) => c.id === id);
@@ -1684,26 +1679,47 @@ export function SheetGrid({
     focusGrid();
   };
 
-  const startResize = (id: string, e: ReactMouseEvent) => {
+  const startResize = (i: number, e: ReactMouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (e.button !== 0) return;
+    finishEditing();
+    const table = (e.currentTarget as HTMLElement).closest("table");
+    const colEls = table?.querySelectorAll("col");
+    const heads = table?.querySelectorAll<HTMLElement>("thead tr:first-child th");
+    if (!table || !colEls || !heads) return;
+    // Items stretches to fill the sheet until a column is resized: from then on it keeps the width it
+    // has on the screen, so only the dragged column changes, as in Excel (the user, 2026-12-25).
+    const now = cols.map((c, k) => (c.id === "description" ? Math.round(heads[k + 1].getBoundingClientRect().width) : c.width));
     const startX = e.clientX;
-    // Start from the width on screen (Items stretches to fill the sheet).
-    const startW = Math.round(
-      (e.currentTarget as HTMLElement).parentElement?.getBoundingClientRect()
-        .width ?? cols.find((c) => c.id === id)!.width,
-    );
-    let last = startW;
+    let last = now[i];
+    // Only the table's own widths move while dragging; the sheet is drawn again at the end.
+    const show = () => {
+      const total = ROW_HEADER_W + now.reduce((n, w, k) => n + (k === i ? last : w), 0);
+      cols.forEach((c, k) => {
+        if (k === i || c.id === "description") colEls[k + 1].style.width = `${k === i ? last : now[k]}px`;
+      });
+      table.style.width = `${total}px`;
+      table.style.minWidth = `${total}px`;
+    };
     const move = (ev: globalThis.MouseEvent) => {
-      last = Math.max(40, Math.round(startW + ev.clientX - startX));
-      setResizing({ id, width: last });
+      last = Math.min(1500, Math.max(40, Math.round(now[i] + ev.clientX - startX)));
+      show();
     };
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
-      saveWidths({ ...savedWidths, [id]: last });
-      setResizing(null);
+      document.body.style.removeProperty("cursor");
+      if (last === now[i]) return;
+      const next = { ...savedWidths };
+      const items = cols.findIndex((c) => c.id === "description");
+      if (items >= 0) next.description = now[items];
+      // Whole columns selected: all of them take the width.
+      const all = fullCols && !fullRows && i >= range.c1 && i <= range.c2;
+      for (let k = all ? range.c1 : i; k <= (all ? range.c2 : i); k++) next[cols[k].id] = last;
+      saveWidths(next);
     };
+    document.body.style.setProperty("cursor", "col-resize");
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
   };
@@ -1741,6 +1757,8 @@ export function SheetGrid({
   const keepFocus = (e: ReactMouseEvent) => e.preventDefault();
   const tool =
     "grid size-6 place-items-center rounded-sm border border-transparent text-[#444] transition-colors hover:border-[#c6c6c6] hover:bg-[#e1e1e1] disabled:pointer-events-none disabled:opacity-35";
+  // Items stretches to the window's edge until it has a width of its own.
+  const itemsFixed = savedWidths.description != null;
   const tableWidth = cols.reduce((s, c) => s + c.width, 0);
   const nameBox =
     fullCols && !fullRows
@@ -2023,7 +2041,7 @@ export function SheetGrid({
           className="border-separate border-spacing-0"
           style={{
             ...FONT,
-            width: "100%",
+            width: itemsFixed ? tableWidth + ROW_HEADER_W : "100%",
             minWidth: tableWidth + ROW_HEADER_W,
             tableLayout: "fixed",
           }}
@@ -2034,7 +2052,7 @@ export function SheetGrid({
               // Items has no fixed width, so it takes the spare room and the sheet fills the whole width.
               <col
                 key={c.id}
-                style={{ width: c.id === "description" ? undefined : c.width }}
+                style={{ width: c.id === "description" && !itemsFixed ? undefined : c.width }}
               />
             ))}
           </colgroup>
@@ -2081,9 +2099,9 @@ export function SheetGrid({
                       role="separator"
                       aria-orientation="vertical"
                       title="Drag to resize · double-click to reset"
-                      onMouseDown={(e) => startResize(c.id, e)}
+                      onMouseDown={(e) => startResize(i, e)}
                       onDoubleClick={() => resetWidth(c.id)}
-                      className="absolute top-0 -right-[3px] z-10 h-full w-[6px] cursor-col-resize hover:bg-[#217346]/40"
+                      className="absolute top-0 -right-[4px] z-10 h-full w-[9px] cursor-col-resize hover:bg-[#217346]/40"
                     />
                   </th>
                 );

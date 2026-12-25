@@ -246,7 +246,8 @@ const str = (v: Value): string => {
 const flat = (vs: (Value | Value[])[]) => vs.flatMap((v) => (Array.isArray(v) ? v : [v]));
 const round = (x: number, d: number) => {
   const f = 10 ** d;
-  return Math.round((x + Math.sign(x) * Number.EPSILON) * f) / f;
+  // On 15 digits, as Excel counts: 192806.00499999998 is 192806.005, so 192,806.01.
+  return (Math.sign(x) * Math.round(Number((Math.abs(x) * f).toPrecision(15)))) / f;
 };
 
 /** TEXT(value, format) for the formats an invoice uses: "0", "0.00", "#,##0.00", "d-mmm-yy". */
@@ -288,6 +289,25 @@ const FUNCS: Record<string, (args: (Value | Value[])[]) => Value> = {
   },
   CONCATENATE: (a) => flat(a).map(str).join(""),
   UPPER: (a) => str(a[0] as Value).toUpperCase(),
+  LOWER: (a) => str(a[0] as Value).toLowerCase(),
+  // As Excel: spaces at the ends off, several inside as one (the Performa's Delivery uses it).
+  TRIM: (a) => str(a[0] as Value).replace(/ +/g, " ").replace(/^ | $/g, ""),
+  LEN: (a) => str(a[0] as Value).length,
+  LEFT: (a) => str(a[0] as Value).slice(0, Math.max(0, a.length > 1 ? num(a[1] as Value) : 1)),
+  RIGHT: (a) => {
+    const n = Math.max(0, a.length > 1 ? num(a[1] as Value) : 1);
+    return n ? str(a[0] as Value).slice(-n) : "";
+  },
+  MID: (a) => str(a[0] as Value).slice(Math.max(0, num(a[1] as Value) - 1), Math.max(0, num(a[1] as Value) - 1) + Math.max(0, num(a[2] as Value))),
+  SUBSTITUTE: (a) => (str(a[1] as Value) ? str(a[0] as Value).split(str(a[1] as Value)).join(str(a[2] as Value)) : str(a[0] as Value)),
+  COUNT: (a) => flat(a).filter((v) => typeof v === "number").length,
+  COUNTA: (a) => flat(a).filter((v) => v != null).length,
+  AVERAGE: (a) => {
+    const n = flat(a).filter((v): v is number => typeof v === "number");
+    if (!n.length) throw new Error("#DIV/0!");
+    return n.reduce((s, v) => s + v, 0) / n.length;
+  },
+  NOT: (a) => !num(a[0] as Value),
   AND: (a) => flat(a).every((v) => Boolean(num(v))),
   OR: (a) => flat(a).some((v) => Boolean(num(v))),
 };
@@ -513,11 +533,14 @@ export function display(v: Value, fmt?: string): string {
   if (!fmt || fmt === "General") return String(Math.round(v * 1e9) / 1e9);
   const body = fmt.split(";")[0];
   // The currency sign in front of the number: "￥"#,##0.00, "$"#,##0 (总货值 on the China files).
-  const yuan = /^[^0#?]*?([$￥¥€£])/.exec(body)?.[1] ?? (fmt.includes("￥") ? "￥" : "");
+  const yuan = /^[^0#?]*?([$￥¥€£₹])/.exec(body)?.[1] ?? (fmt.includes("￥") ? "￥" : "");
   const dec = /0\.(0+)/.exec(body)?.[1].length ?? 0;
   const grouped = /#,##/.test(body);
+  // An accounting format shows 0 as "-", as the downloaded file does: _("$"* "-"??_).
+  if (v === 0 && /"-"/.test(fmt.split(";")[2] ?? "")) return `${yuan}${yuan ? " " : ""}-`;
   const text = round(Math.abs(v), dec).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: grouped });
-  return `${v < 0 && round(Math.abs(v), dec) !== 0 ? "-" : ""}${yuan}${text}`;
+  if (v < 0 && round(Math.abs(v), dec) !== 0) return /\\?\(.*[0#].*\)/.test(fmt.split(";")[1] ?? "") ? `${yuan}(${text})` : `-${yuan}${text}`;
+  return `${yuan}${text}`;
 }
 
 /** What was typed in a cell, read the way Excel reads it: "=…" formula, a number, or text. */

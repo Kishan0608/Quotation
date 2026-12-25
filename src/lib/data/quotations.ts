@@ -3,9 +3,9 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { blankLine } from "@/components/quotation/line-utils";
 import { loadingCode } from "@/lib/loading/code";
 import { itemKey } from "@/lib/loading/prices";
+import { isClientsQuote, sameParty } from "@/lib/quotation/same-client";
 import type { LoadingItem } from "@/lib/loading/types";
 import { MAX_COMMISSION, MIN_COMMISSION, typedTotals } from "@/lib/quotation/calc";
-import { quoteValue } from "./like";
 import { HIDEABLE_COLUMNS, STANDARD_COLUMNS, type HideableColumn, type QuoteHeader, type QuoteLine, type StandardColumn } from "@/lib/quotation/types";
 import type { CompanySettingsRow, Database, QuotationItemRow, QuotationRow, QuotationStatus } from "@/lib/supabase/database.types";
 
@@ -167,146 +167,77 @@ export type CustomerPriceHistory = {
   loadings: [string, PriceRefEntry][];
 };
 
-const normName = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
-const SKIP_WORDS = new Set(["co", "ltd", "pvt", "inc", "llc", "llp", "the", "and", "for", "pipe", "fittings", "fitting", "steel", "india", "company", "limited", "enterprise", "enterprises", "traders", "trading"]);
-
-function customerTerms(...inputs: string[]): string[] {
-  const raw = inputs.map(normName).filter((s) => s.length >= 2);
-  const words = inputs
-    .flatMap((inp) => inp.split(/[\s,./()]+/))
-    .map((w) => w.trim().toLowerCase())
-    .filter((w) => w.length >= 3 && !SKIP_WORDS.has(w));
-  return [...new Set([...raw, ...words])].slice(0, 10);
-}
-
 /**
- * Looks up this customer's per-item previous prices across both past quotations and past loadings
- * (newest first, falling back to older quotations/loadings when an item wasn't in the newest one).
+ * A client's previous price of each item, from its own quotations and its own loadings (the newest
+ * that has the item). Only what is certainly this client's: see same-client.ts.
  */
 export async function customerPriceHistory(
   supabase: Client,
   opts: {
-    customerName: string;
+    /** The client's company names (the loading's client and its consignee; the quotation's customer). */
+    companies: string[];
+    /** Asked from a loading: its party ("" when it has none). Its earlier loadings are that party's own. */
+    party?: string | null;
+    /** Asked from a quotation: its contact person. */
     contactPerson?: string;
-    extraTerms?: string[];
     exceptQuotationId?: string | null;
     exceptLoadingId?: string | null;
     /** Only loadings numbered before this one (a loading's previous shipments, never later ones). */
     beforeLoadingNo?: number | null;
     /** Only quotations dated on or before this day (YYYY-MM-DD). */
     onOrBefore?: string | null;
-    /**
-     * The loading's party: its earlier loadings are that party's own (BALAJI (KOL) = BALAJIKOL),
-     * never another party's with the same customer name (SKF IRON AND MINING imports for several).
-     * `partyKnown`: the party has loadings, so none of its own before this one means none at all.
-     */
-    party?: string | null;
-    partyKnown?: boolean;
   },
 ): Promise<CustomerPriceHistory> {
-  const allInputs = [opts.customerName, opts.contactPerson ?? "", ...(opts.extraTerms ?? [])].filter((s) => s.trim().length > 0);
-  const rawExact = allInputs.map(normName).filter((s) => s.length >= 2);
-  let terms = customerTerms(...allInputs);
-  if (!terms.length) return { quotes: [], loadings: [] };
+  const companies = opts.companies.map((n) => n.trim()).filter(Boolean);
+  const party = opts.party?.trim() ?? "";
+  const contact = opts.contactPerson?.trim() ?? "";
+  if (!companies.length && !party && !contact) return { quotes: [], loadings: [] };
 
-  // Also resolve matching customers so a shipping mark ("BALAJI") links to the saved company name and vice versa.
-  const cOr = terms.flatMap((t) => {
-    const p = quoteValue(`%${escapeLike(t)}%`);
-    return [`name.ilike.${p}`, `contact_person.ilike.${p}`, `address.ilike.${p}`, `note.ilike.${p}`];
-  });
-  const { data: custRows } = await supabase.from("customers").select("name, contact_person").or(cOr.join(",")).limit(10);
-  if (custRows?.length) {
-    terms = customerTerms(...allInputs, ...custRows.flatMap((c) => [c.name, c.contact_person ?? ""]));
-  }
+  let qQuery = supabase
+    .from("quotations")
+    .select("id, quote_no, quote_date, customer_name, contact_person")
+    .order("quote_date", { ascending: false })
+    .order("created_at", { ascending: false })
+    .limit(1000);
+  if (opts.exceptQuotationId) qQuery = qQuery.neq("id", opts.exceptQuotationId);
+  if (opts.onOrBefore) qQuery = qQuery.lte("quote_date", opts.onOrBefore);
+  let lQuery = supabase
+    .from("loadings")
+    .select("id, party, customer_name")
+    .order("loading_date", { ascending: false, nullsFirst: false })
+    .order("loading_no", { ascending: false })
+    .limit(1000);
+  if (opts.exceptLoadingId) lQuery = lQuery.neq("id", opts.exceptLoadingId);
+  if (opts.beforeLoadingNo != null) lQuery = lQuery.lt("loading_no", opts.beforeLoadingNo);
+  const [quoteRes, loadingRes] = await Promise.all([qQuery, lQuery]);
+  if (quoteRes.error) throw quoteRes.error;
+  if (loadingRes.error) throw loadingRes.error;
 
-  const fetchQuotes = async (searchTerms: string[]) => {
-    const qOr = searchTerms.flatMap((t) => {
-      const p = quoteValue(`%${escapeLike(t)}%`);
-      return [`customer_name.ilike.${p}`, `contact_person.ilike.${p}`, `reference.ilike.${p}`, `search_text.ilike.${p}`];
-    });
-    let qQuery = supabase
-      .from("quotations")
-      .select("id, quote_no, quote_date, reference, customer_name, contact_person, search_text, created_at")
-      .or(qOr.join(","))
-      .order("quote_date", { ascending: false })
-      .order("created_at", { ascending: false })
-      .limit(40);
-    if (opts.exceptQuotationId) qQuery = qQuery.neq("id", opts.exceptQuotationId);
-    if (opts.onOrBefore) qQuery = qQuery.lte("quote_date", opts.onOrBefore);
-    const { data } = await qQuery;
-    return data ?? [];
-  };
-
-  const fetchLoadings = async (searchTerms: string[]) => {
-    const lOr = searchTerms.flatMap((t) => {
-      const p = quoteValue(`%${escapeLike(t)}%`);
-      return [`customer_name.ilike.${p}`, `party.ilike.${p}`, `consignee.ilike.${p}`, `title.ilike.${p}`];
-    });
-    let lQuery = supabase
-      .from("loadings")
-      .select("id, loading_no, series, title, party, customer_name, consignee, loading_date, items")
-      .or(lOr.join(","))
-      .order("loading_date", { ascending: false, nullsFirst: false })
-      .order("loading_no", { ascending: false })
-      .limit(80);
-    if (opts.exceptLoadingId) lQuery = lQuery.neq("id", opts.exceptLoadingId);
-    if (opts.beforeLoadingNo != null) lQuery = lQuery.lt("loading_no", opts.beforeLoadingNo);
-    const { data } = await lQuery;
-    return data ?? [];
-  };
-
-  const [quoteRows, loadingRows] = await Promise.all([fetchQuotes(terms), fetchLoadings(terms)]);
-
-  const matchesCustomer = (fields: (string | null | undefined)[], extraSet: string[] = []) => {
-    const hay = fields.map((x) => normName(x ?? "")).filter(Boolean).join(" | ");
-    if (!hay) return false;
-    const allTerms = [...new Set([...rawExact, ...terms, ...extraSet])];
-    return allTerms.some((t) => {
-      if (t.length >= 3) return hay.includes(t);
-      if (t.length === 2) return new RegExp(`(?:^|[^a-z0-9])${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9])`).test(hay);
-      return false;
-    });
-  };
-
-  let matchedLoadings = loadingRows.filter((l) => matchesCustomer([l.customer_name, l.party, l.consignee, l.title]));
-  let matchedQuotes = quoteRows.filter((q) => matchesCustomer([q.customer_name, q.contact_person, q.reference, q.search_text]));
-
-  // Two-hop bridge: if a past loading gives the legal company name (or a quotation gives contact/ref), pull the other side too.
-  const bridgedFromLoadings = customerTerms(
-    ...matchedLoadings.flatMap((l) => [l.customer_name ?? "", l.party ?? "", (l.consignee ?? "").split(/\r?\n/)[0] ?? ""]),
-  ).filter((t) => !terms.includes(t));
-  const bridgedFromQuotes = customerTerms(
-    ...matchedQuotes.flatMap((q) => [q.customer_name ?? "", q.contact_person ?? ""]),
-  ).filter((t) => !terms.includes(t));
-
-  if (bridgedFromLoadings.length || bridgedFromQuotes.length) {
-    const [moreQuotes, moreLoadings] = await Promise.all([
-      bridgedFromLoadings.length ? fetchQuotes(bridgedFromLoadings.slice(0, 6)) : Promise.resolve([]),
-      bridgedFromQuotes.length ? fetchLoadings(bridgedFromQuotes.slice(0, 6)) : Promise.resolve([]),
-    ]);
-    const seenQ = new Set(quoteRows.map((q) => q.id));
-    for (const q of moreQuotes) if (!seenQ.has(q.id)) quoteRows.push(q);
-    const seenL = new Set(loadingRows.map((l) => l.id));
-    for (const l of moreLoadings) if (!seenL.has(l.id)) loadingRows.push(l);
-    matchedQuotes = quoteRows.filter((q) => matchesCustomer([q.customer_name, q.contact_person, q.reference, q.search_text], bridgedFromLoadings));
-    matchedLoadings = loadingRows.filter((l) => matchesCustomer([l.customer_name, l.party, l.consignee, l.title], bridgedFromQuotes));
-  }
-
-  // A known party: only its own loadings (spaces / brackets aside: "BALAJI (KOL)" = "BALAJIKOL").
-  const partyKey = (s: string | null | undefined) => (s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  const wanted = partyKey(opts.party);
-  if (wanted.length >= 2) {
-    const own = matchedLoadings.filter((l) => partyKey(l.party) === wanted);
-    if (own.length || opts.partyKnown) matchedLoadings = own;
+  const client = { companies, party: party || (companies.length ? "" : contact) };
+  const matchedQuotes = quoteRes.data.filter((q) => isClientsQuote(q, client)).slice(0, 40);
+  const ownLoadings = loadingRes.data
+    .filter((l) =>
+      party
+        ? sameParty(l.party, party)
+        : isClientsQuote({ customer_name: companies[0] ?? "", contact_person: contact }, { companies: [l.customer_name ?? ""], party: l.party }),
+    )
+    .slice(0, 80);
+  let matchedLoadings: { loading_no: number; series: string | null; loading_date: string | null; items: unknown }[] = [];
+  if (ownLoadings.length) {
+    const { data, error } = await supabase.from("loadings").select("id, loading_no, series, loading_date, items").in("id", ownLoadings.map((l) => l.id));
+    if (error) throw error;
+    const byId = new Map(data.map((l) => [l.id, l]));
+    matchedLoadings = ownLoadings.flatMap((l) => byId.get(l.id) ?? []);
   }
 
   const quotesMap = new Map<string, PriceRefEntry>();
   if (matchedQuotes.length) {
-    const { data: itemRows } = await supabase
+    const { data: itemRows, error } = await supabase
       .from("quotation_items")
       .select("quotation_id, description, remarks, unit_price, position")
       .in("quotation_id", matchedQuotes.map((q) => q.id))
       .order("position");
+    if (error) throw error;
     const byQuote = new Map<string, typeof itemRows>();
     for (const item of itemRows ?? []) {
       const list = byQuote.get(item.quotation_id) ?? [];
@@ -325,7 +256,7 @@ export async function customerPriceHistory(
   const loadingsMap = new Map<string, PriceRefEntry>();
   for (const l of matchedLoadings) {
     const items = Array.isArray(l.items) ? (l.items as LoadingItem[]) : [];
-    const ref = loadingCode({ series: l.series, loading_no: Number(l.loading_no) });
+    const ref = loadingCode({ series: l.series ?? "FPP", loading_no: Number(l.loading_no) });
     for (const it of items) {
       if (!it.description?.trim() || it.price == null || !(Number(it.price) > 0)) continue;
       const key = itemKey(it.description, it.length ?? "");

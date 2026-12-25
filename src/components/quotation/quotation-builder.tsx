@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ClipboardList, Copy, FileUp, Save, Trash2 } from "lucide-react";
+import { ArrowLeft, ClipboardList, Copy, FileUp, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -10,7 +10,8 @@ import { Button, ButtonLink } from "@/components/ui/button";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { Field, Input, Textarea } from "@/components/ui/field";
-import { LoadingOverlay } from "@/components/ui/loading-overlay";
+import { keepPageAs } from "@/components/ui/fresh-page";
+import { SaveState } from "@/components/ui/save-state";
 import type { PriceRefEntry } from "@/lib/data/quotations";
 import { fmtDateTime, parseNumber, round2 } from "@/lib/format";
 import type { CustomerPick } from "@/lib/customers/schema";
@@ -21,6 +22,7 @@ import { chinaLine } from "@/lib/quotation/china-document";
 import { sortLines } from "@/lib/quotation/line-order";
 import { applyInventoryChanges } from "@/lib/quotation/live-inventory";
 import { HIDEABLE_COLUMNS, STANDARD_COLUMNS, type ColumnLayoutPatch, type CompanyInfo, type QuoteDocument, type QuoteHeader, type QuoteLine, type StandardColumn } from "@/lib/quotation/types";
+import { useAutosave } from "@/lib/use-autosave";
 import { useLocalStorage, writeLocalStorage } from "@/lib/use-local-storage";
 import { ExportMenu } from "./export-menu";
 import { ImportDialog, type ImportedLine } from "./import-dialog";
@@ -79,8 +81,14 @@ export function QuotationBuilder(props: BuilderProps) {
   const [header, setHeader] = useState<QuoteHeader>(props.header);
   const [lines, setLines] = useState<QuoteLine[]>(props.lines);
   const [history, setHistory] = useState<{ past: QuoteLine[][]; future: QuoteLine[][] }>({ past: [], future: [] });
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [dirty, setDirtyState] = useState(false);
+  /** Changes made by the user so far: each new one is saved by itself (useAutosave). */
+  const [edits, setEdits] = useState(0);
+  /** A change by the user; `false`: nothing left to save. */
+  const setDirty = useCallback((on: boolean) => {
+    setDirtyState(on);
+    if (on) setEdits((n) => n + 1);
+  }, []);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [priceHistory, setPriceHistory] = useState<{ quotes: Map<string, PriceRefEntry>; loadings: Map<string, PriceRefEntry> } | null>(null);
@@ -95,7 +103,7 @@ export function QuotationBuilder(props: BuilderProps) {
     }
     let stale = false;
     const timer = setTimeout(() => {
-      void loadCustomerPriceHistory({ customerName: cname, contactPerson: cperson, exceptId: id }).then((res) => {
+      void loadCustomerPriceHistory({ companies: [cname], contactPerson: cperson, exceptId: id }).then((res) => {
         if (stale || !res.ok) return;
         const quotes = new Map(res.data.quotes);
         const loadings = new Map(res.data.loadings);
@@ -155,9 +163,9 @@ export function QuotationBuilder(props: BuilderProps) {
   // ---- Live inventory ----------------------------------------------------------------
   // Inventory changes made while this quotation is open (an import, a price edit, another PC)
   // reach its lines without a refresh; a saved quotation is never re-priced just by opening it.
-  const live = useRef({ lines, header });
+  const live = useRef({ lines, header, editing: false });
   useEffect(() => {
-    live.current = { lines, header };
+    live.current = { lines, header, editing: id == null || edits > 0 };
   });
   const [inventoryVersion, setInventoryVersion] = useState(0);
   useInventoryChanges(!readOnly, (items) => {
@@ -167,7 +175,10 @@ export function QuotationBuilder(props: BuilderProps) {
     if (!r.updated && !r.linked) return;
     live.current.lines = r.lines;
     setLines(r.lines);
-    setDirty(true);
+    // Only looked at, it is not saved by itself: opening an old quotation must not change the prices
+    // it was sent with. One being made or edited here is saved with the new prices.
+    if (live.current.editing) setDirty(true);
+    else setDirtyState(true);
     const parts = [r.updated ? `${r.updated} line${r.updated === 1 ? "" : "s"} re-priced` : "", r.linked ? `${r.linked} new line${r.linked === 1 ? "" : "s"} now found in inventory` : ""].filter(Boolean);
     toast.success(`Inventory changed: ${parts.join(", ")}.`);
   });
@@ -429,22 +440,26 @@ export function QuotationBuilder(props: BuilderProps) {
   };
 
   // ---- Save / delete ------------------------------------------------------------
-  const save = useCallback(async () => {
-    if (readOnly || saving) return;
+  const missingLine = filledLines.findIndex((l) => !l.description.trim());
+  const check = () => {
     if (!header.customer_name.trim()) {
       toast.error("Enter the customer name (step 1).");
       document.getElementById("step-customer")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      return;
+      return false;
     }
     if (!filledLines.length) {
       toast.error("Add at least one item (step 3).");
-      return;
+      return false;
     }
-    const missing = filledLines.findIndex((l) => !l.description.trim());
-    if (missing >= 0) {
-      toast.error(`Line ${missing + 1} needs a description.`);
-      return;
+    if (missingLine >= 0) {
+      toast.error(`Line ${missingLine + 1} needs a description.`);
+      return false;
     }
+    return true;
+  };
+  /** The quotation's id once saved (a new one gets it with its first save). */
+  const savedId = useRef(props.id);
+  const send = async () => {
     // Each line's row on its sheet (empty rows included), so it opens again in the same place.
     const rowOnSheet = new Map<string, number>();
     const perSheet = new Map<number, number>();
@@ -453,9 +468,8 @@ export function QuotationBuilder(props: BuilderProps) {
       rowOnSheet.set(l.key, n);
       perSheet.set(l.sheet, n + 1);
     }
-    setSaving(true);
     const res = await saveQuotation({
-      id,
+      id: savedId.current,
       header: { ...header, valid_until: header.valid_until || null },
       lines: filledLines.map((l) => ({
         inventory_item_id: l.inventory_item_id,
@@ -482,20 +496,40 @@ export function QuotationBuilder(props: BuilderProps) {
         overrides: typedTotals(l.overrides),
       })),
     });
-    setSaving(false);
-    if (!res.ok) {
-      toast.error(res.error);
-      return;
-    }
-    toast.success(res.message);
-    setDirty(false);
+    if (res.ok) savedId.current = res.data.id;
+    return res;
+  };
+  /** After a save: a new quotation stays on the screen as it is, now under its own address. */
+  const afterSave = (res: { data: { id: string; quoteNo: string } }) => {
     setQuoteNo(res.data.quoteNo);
-    if (isNew) {
-      writeLocalStorage(DRAFT_KEY, null);
-      setId(res.data.id);
-      router.replace(`/quotations/${res.data.id}`);
+    setDirtyState(false);
+    if (!isNew) return;
+    writeLocalStorage(DRAFT_KEY, null);
+    setId(res.data.id);
+    keepPageAs(res.data.id);
+  };
+  // Saved by itself once it has a customer and items, and every item its name; until then the top bar says what is missing.
+  const needs = !header.customer_name.trim() ? "add the customer name" : !filledLines.length ? "add an item" : missingLine >= 0 ? `line ${missingLine + 1} needs a description` : null;
+  const autosave = useAutosave({
+    edits,
+    ready: !readOnly && needs == null,
+    hold: deleting || importOpen,
+    send,
+    onSaved: afterSave,
+  });
+  /** Saves now, without waiting (Ctrl+S, Duplicate); the top bar shows it. */
+  const save = async () => {
+    if (readOnly || deleting || !check()) return false;
+    const res = await autosave.run();
+    if (!res?.ok) {
+      toast.error(res ? res.error : "Could not save: no connection to the server.");
+      return false;
     }
-  }, [readOnly, saving, header, filledLines, lines, id, isNew, router]);
+    afterSave(res);
+    return true;
+  };
+  // New inventory prices on a quotation that was only opened: shown, and saved with the next change.
+  const newPrices = dirty && !autosave.waiting && autosave.status !== "saving";
 
   const runDelete = async () => {
     if (!id) return;
@@ -507,28 +541,27 @@ export function QuotationBuilder(props: BuilderProps) {
       return;
     }
     toast.success(res.message);
+    autosave.stop();
     setDirty(false);
     router.push("/quotations");
   };
 
-  // Ctrl+S saves; warn before leaving with unsaved changes.
+  // Ctrl+S saves (useAutosave warns before leaving with unsaved changes).
+  const saveRef = useRef(save);
+  useEffect(() => {
+    saveRef.current = save;
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        save();
+        void saveRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [save]);
+  }, []);
 
-  useEffect(() => {
-    if (!dirty || readOnly) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [dirty, readOnly]);
 
   // Unsaved new quotations are kept in this browser so nothing is lost on a refresh.
   // The restore banner is only offered before the user starts a new one.
@@ -576,8 +609,24 @@ export function QuotationBuilder(props: BuilderProps) {
               {readOnly ? <Badge tone="amber">Read only</Badge> : null}
             </div>
           </div>
+          {/* No Save button (the user, 2026-12-25): it saves by itself, as the loading page does. */}
+          {readOnly ? null : newPrices ? (
+            <span role="status" className="max-w-72 text-xs text-slate-500">New inventory prices: saved with your next change</span>
+          ) : (
+            <SaveState status={autosave.status === "idle" && id ? "saved" : autosave.status} error={autosave.error} needs={needs} />
+          )}
           {id ? (
-            <ButtonLink href={`/quotations/new?from=${id}`} variant="outline" title="Duplicate as a new quotation">
+            <ButtonLink
+              href={`/quotations/new?from=${id}`}
+              variant="outline"
+              title="Duplicate as a new quotation"
+              onClick={(e) => {
+                // The copy is made from the saved quotation: the last changes are saved first.
+                if (!autosave.waiting) return;
+                e.preventDefault();
+                void save().then((ok) => ok && router.push(`/quotations/new?from=${id}`));
+              }}
+            >
               <Copy /> <span className="hidden md:inline">Duplicate</span>
             </ButtonLink>
           ) : null}
@@ -596,11 +645,6 @@ export function QuotationBuilder(props: BuilderProps) {
             fileBase={{ quoteNo: quoteNo ?? "Quotation", customer: header.customer_name, date: header.quote_date }}
             customerSheet={header.sheet_names[0] || "Quotation"}
           />
-          {!readOnly ? (
-            <Button onClick={save} loading={saving} data-shortcut="s" aria-keyshortcuts="S" title="Save (Ctrl+S)">
-              <Save /> Save
-            </Button>
-          ) : null}
         </div>
       </div>
 
@@ -783,7 +827,6 @@ export function QuotationBuilder(props: BuilderProps) {
       </fieldset>
 
       <ImportDialog open={importOpen} onClose={() => setImportOpen(false)} onAdd={addItems} priceOf={(item) => lineFromItem(item, 1, header, sheetIndex).unit_price} />
-      {saving ? <LoadingOverlay label="Saving" detail="The quotation and its lines…" /> : null}
       <ConfirmDialog
         open={sheetToDelete != null}
         title={`Delete sheet "${sheetToDelete != null ? header.sheet_names[sheetToDelete] : ""}"?`}

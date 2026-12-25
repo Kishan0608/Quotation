@@ -4,6 +4,19 @@ import type { InventoryInput } from "./schema";
 export const norm = (s: string | null | undefined) => (s ?? "").toUpperCase().replace(/[\s()（）]/g, "");
 
 /**
+ * An item's name however a sheet writes it: 3"X2"XSCH40 REDUCER = 3"X2"SCH40 (the X before the
+ * schedule; two sizes without a kind are a reducer, a TEE says so). On 2026-12-19 a price list
+ * without those added 68 reducers a second time instead of changing their price.
+ */
+function nameKey(description: string) {
+  const n = norm(description).replace(/''|[”″]/g, '"').replace(/X(?=SCH|STD)/g, "");
+  return /"X[^"]*"/.test(n) ? n.replace(/REDUCERS?|CONCENTRIC|ECCENTRIC/g, "") : n;
+}
+
+/** The length / note, or the kind of reducer when the name says it ("... REDUCER CONCENTRIC"). */
+const lengthOfItem = (e: { description: string; note?: string | null }) => lengthOf(e.note) ?? norm(e.description).match(/CONCENTRIC|ECCENTRIC/)?.[0] ?? null;
+
+/**
  * The length / note that tells items of the same name apart ("440MM", "STANDARD", "CONCENTRIC",
  * "Q235"). Empty or a stray letter ("S") means the sheet didn't give one: null.
  */
@@ -37,20 +50,20 @@ type ImportPlan = {
  * When the inventory has no length for the item, the name decides.
  */
 function sameItems(row: InventoryInput, byName: Map<string, ExistingItem[]>): ExistingItem[] {
-  const named = byName.get(norm(row.description)) ?? [];
+  const named = byName.get(nameKey(row.description)) ?? [];
   if (!named.length) return [];
-  const length = lengthOf(row.note);
+  const length = lengthOfItem(row);
   if (length) {
-    const exact = named.filter((e) => lengthOf(e.note) === length);
-    return exact.length ? exact : named.filter((e) => lengthOf(e.note) == null);
+    const exact = named.filter((e) => lengthOfItem(e) === length);
+    return exact.length ? exact : named.filter((e) => lengthOfItem(e) == null);
   }
-  return new Set(named.map((e) => lengthOf(e.note))).size === 1 ? named : [];
+  return new Set(named.map((e) => lengthOfItem(e))).size === 1 ? named : [];
 }
 
 /** For each row, the inventory item(s) it is (same name and length); empty = a new item. */
 export function existingFor(rows: InventoryInput[], existing: ExistingItem[]): ExistingItem[][] {
   const byName = new Map<string, ExistingItem[]>();
-  for (const e of existing) byName.set(norm(e.description), [...(byName.get(norm(e.description)) ?? []), e]);
+  for (const e of existing) byName.set(nameKey(e.description), [...(byName.get(nameKey(e.description)) ?? []), e]);
   return rows.map((row) => sameItems(row, byName));
 }
 
@@ -61,7 +74,7 @@ export function existingFor(rows: InventoryInput[], existing: ExistingItem[]): E
  */
 export function planImport(rows: InventoryInput[], existing: ExistingItem[]): ImportPlan {
   const byName = new Map<string, ExistingItem[]>();
-  for (const e of existing) byName.set(norm(e.description), [...(byName.get(norm(e.description)) ?? []), e]);
+  for (const e of existing) byName.set(nameKey(e.description), [...(byName.get(nameKey(e.description)) ?? []), e]);
 
   const groups = new Map<string, ExistingItem[]>();
   const lastPrice = new Map<string, number>();
@@ -86,7 +99,7 @@ export function planImport(rows: InventoryInput[], existing: ExistingItem[]): Im
       if (row.unit_price != null) newItems[i] = { ...newItems[i], unit_price: row.unit_price };
     } else {
       newItems.push(row);
-      const name = norm(row.description);
+      const name = nameKey(row.description);
       const entry = { id: String(newItems.length - 1), description: row.description, note: row.note ?? null, unit_price: null };
       newByName.set(name, [...(newByName.get(name) ?? []), entry]);
     }

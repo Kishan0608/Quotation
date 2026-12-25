@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseSheets } from "./parse-lines";
+import { parseSheets } from "./tables";
 
 describe("an Excel enquiry with several sheets", () => {
   it("reads every sheet as its own table, even with the columns in other places", () => {

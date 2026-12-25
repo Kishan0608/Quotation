@@ -15,6 +15,20 @@ const isLegacyOle = (data: ArrayBuffer) => {
 export async function repairXlsx(data: ArrayBuffer): Promise<ArrayBuffer> {
   const { default: JSZip } = await import("jszip");
   const zip = await JSZip.loadAsync(data);
+  // Parts written with a prefix on Excel's own names ("<x:workbook xmlns:x=...>", "<x:c>", as some
+  // tools save price lists; PIPE_FITTINGS_PRICE_LIST.xlsx, 2026-12-19): ExcelJS finds no sheets in
+  // them. The prefix is taken off, as Excel itself writes these parts.
+  const MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  for (const name of Object.keys(zip.files).filter((n) => /^xl\/.*\.xml$/.test(n))) {
+    const xml = await zip.file(name)!.async("string");
+    const m = xml.match(new RegExp(`xmlns:(\\w+)="${MAIN.replace(/[.\/]/g, "\\$&")}"`));
+    if (!m) continue;
+    const p = m[1];
+    const fixed = xml
+      .replace(new RegExp(`<(/?)${p}:`, "g"), "<$1")
+      .replace(new RegExp(`xmlns:${p}="`), 'xmlns="');
+    zip.file(name, fixed);
+  }
   for (const name of Object.keys(zip.files)) {
     if (/^xl\/drawings\//.test(name) || /^xl\/vbaProject\.bin$/i.test(name)) zip.remove(name);
     else if (name === "[Content_Types].xml") {

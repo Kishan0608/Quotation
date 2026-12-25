@@ -233,6 +233,7 @@ export function toImportRows(answer: AiLine[], catalog: Catalog): ImportRow[] {
     const why = v.why ?? text(line.reason, 200);
     return {
       text: text(line.source, 200) || "Item",
+      ...(second[i]?.read ? { read: second[i].read } : {}),
       qty,
       matches: withSuggestions(v.matches, second[i]),
       status: v.status,
@@ -256,7 +257,7 @@ export function resolveRows(rows: ImportRow[], answer: AiLine[], catalog: Catalo
   return rows.map((row, i) => {
     const a = row.status === "matched" ? undefined : byLine.get(i + 1);
     if (!a) return row;
-    const line = standardAsOwnLength({ ...a, source: row.text, length: row.length ?? null, note: row.note ?? null }, catalog);
+    const line = standardAsOwnLength({ ...a, source: row.read ?? row.text, length: row.length ?? null, note: row.note ?? null }, catalog);
     const v = verdictOf(line, catalog, row);
     if (v.status === "none") return row;
     const why = v.why ?? text(a.reason, 200);

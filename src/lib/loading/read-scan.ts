@@ -1,12 +1,13 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import { AI_MODELS } from "../import/ai-prompt";
-import { pdfPages } from "../import/extract";
+import { MAX_PDF_PAGES, pdfPages, readPdf } from "../import/extract";
 import { geminiJson, type GeminiLane, type GeminiPart } from "../import/gemini";
 import type { Box } from "../import/layout";
 import { ocrImage } from "../import/ocr";
 import { readLoadingSheet } from "./china-file";
 import { fixLostDecimals, lineKey, linesToGrid, ocrFix, pagesToGrid, rowKey, typedCell, withoutRepeats, type GridCell, type GridSheet } from "./file-formats";
+import { zonesToSheets } from "./pdf-grid";
 import { readQuotationSheets } from "./quotation-file";
 import { checkRead, settleReads, type CheckedRead, type ScanCheck } from "./scan-check";
 
@@ -53,12 +54,13 @@ export type ScanRead = { sheets: GridSheet[]; how: "text" | "ai" | "ocr"; note?:
 /** What the file is: a loading list (the China team's or a client's), or the quotation sent to the client. */
 export type ScanPurpose = "loading" | "quotation";
 
-/** How many item lines the reader for `purpose` finds in these rows (0: not such a table). */
-function itemsIn(rows: GridCell[][], purpose: ScanPurpose): number {
-  if (purpose === "quotation") return readQuotationSheets([{ name: "Sheet1", rows }])?.lines.length ?? 0;
-  return readLoadingSheet(rows).items.length;
-}
 const sheet = (rows: GridCell[][]): GridSheet[] => [{ name: "Sheet1", rows }];
+/** How many item lines the reader for `purpose` finds in these sheets (0: not such a table). */
+function itemsInSheets(sheets: GridSheet[], purpose: ScanPurpose): number {
+  if (purpose === "quotation") return readQuotationSheets(sheets)?.lines.length ?? 0;
+  return sheets.reduce((n, s) => n + readLoadingSheet(s.rows).items.length, 0);
+}
+const itemsIn = (rows: GridCell[][], purpose: ScanPurpose) => itemsInSheets(sheet(rows), purpose);
 
 const WHAT: Record<ScanPurpose, string> = {
   loading: "a shipment loading list (pipe fittings loaded into containers)",
@@ -201,12 +203,29 @@ export async function readScanned(files: ScanFile[], purpose: ScanPurpose): Prom
   return remember(key, await readFresh(files, purpose));
 }
 
+/**
+ * PDFs' own tables, cell by cell, as the sheets they were printed from; null when a page is a
+ * picture (a scan) or has no text: then the AI or OCR reads them all.
+ */
+export async function pdfSheets(pdfs: PdfDoc[], purpose: ScanPurpose): Promise<GridSheet[] | null> {
+  const read = await Promise.all(pdfs.map((pdf) => readPdf(pdf)));
+  if (read.some((r) => r.pictures.length || !r.pages.some((zones) => zones.length))) return null;
+  return zonesToSheets(read.flatMap((r) => r.pages), purpose);
+}
+
 async function readFresh(files: ScanFile[], purpose: ScanPurpose): Promise<ScanRead> {
   const { getDocumentProxy, renderPageAsImage } = await import("unpdf");
   const pdfs = await Promise.all(files.map((f) => (f.kind === "pdf" ? getDocumentProxy(new Uint8Array(f.buf)) : Promise.resolve(null as PdfDoc | null))));
 
   let textRows: GridCell[][] = [];
   if (pdfs.every((p) => p != null)) {
+    // The PDFs' own cells first: every value in its row and column, the title and the containers too.
+    const sheets = await pdfSheets(pdfs as PdfDoc[], purpose);
+    if (sheets && itemsInSheets(sheets, purpose) > 0) {
+      const long = (pdfs as PdfDoc[]).find((p) => p.numPages > MAX_PDF_PAGES);
+      return { sheets, how: "text", ...(long ? { note: `Only the first ${MAX_PDF_PAGES} of ${long.numPages} pages were read.` } : {}) };
+    }
+    // Else the columns from where the words stand.
     const perFile = await Promise.all(pdfs.map((p) => pdfPages(p!)));
     // A PDF without text (a scan) would leave its lines out: then the AI or OCR reads them all.
     if (perFile.every((pages) => pages.some((lines) => lines.length > 0))) {

@@ -1,28 +1,33 @@
 "use client";
 
-import { Search, Trash2, Truck } from "lucide-react";
+import { CircleCheck, Search, Trash2, Truck } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, useTransition } from "react";
 import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/field";
+import { Input, Select } from "@/components/ui/field";
 import { EmptyState } from "@/components/ui/page-header";
 import { Pagination } from "@/components/ui/pagination";
 import { LoadingOverlay } from "@/components/ui/loading-overlay";
 import { RingSpinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
 import type { LoadingFilters, LoadingListRow } from "@/lib/data/loadings";
-import { fmtDate, fmtMoney } from "@/lib/format";
+import { fmtDate, fmtDateTime, fmtMoney } from "@/lib/format";
 import { loadingCode } from "@/lib/loading/code";
-import { deleteLoading } from "./actions";
+import { deleteLoading, setLoadingVerified } from "./actions";
 
-type Props = { rows: LoadingListRow[]; total: number; filters: LoadingFilters; loadError: string | null };
+type Props = { rows: LoadingListRow[]; total: number; filters: LoadingFilters; loadError: string | null; verifiedReady: boolean };
 
-export function LoadingsList({ rows, total, filters, loadError }: Props) {
+const noChange = () => () => {};
+
+export function LoadingsList({ rows, total, filters, loadError, verifiedReady }: Props) {
   const router = useRouter();
+  /** Times are written by the browser: the server's clock is in another time zone. */
+  const inBrowser = useSyncExternalStore(noChange, () => true, () => false);
   const pathname = usePathname();
   const [pending, startTransition] = useTransition();
   /** The page is changing because of typing in the search box (no blocking loader then). */
@@ -36,12 +41,14 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
     if (timer.current) clearTimeout(timer.current);
   }, []);
 
-  const push = (patch: Partial<Record<"q" | "page" | "size", string | number>>) => {
-    const merged = { q: filters.q, page: filters.page, size: filters.pageSize, ...patch };
+  const push = (patch: Partial<Record<"q" | "page" | "size" | "verified" | "sort", string | number>>) => {
+    const merged = { q: filters.q, page: filters.page, size: filters.pageSize, verified: filters.verified, sort: filters.sort, ...patch };
     const params = new URLSearchParams();
     if (merged.q) params.set("q", String(merged.q));
     if (Number(merged.page) > 1) params.set("page", String(merged.page));
     if (Number(merged.size) !== 25) params.set("size", String(merged.size));
+    if (merged.verified !== "all") params.set("verified", String(merged.verified));
+    if (merged.sort !== "edited") params.set("sort", String(merged.sort));
     const qs = params.toString();
     setTyping("q" in patch);
     startTransition(() => router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false }));
@@ -57,6 +64,17 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
       setToDelete(null);
     } else toast.error(res.error);
   };
+
+  /** The row whose Verified tick is being saved. */
+  const [ticking, setTicking] = useState<string | null>(null);
+  const toggleVerified = async (row: LoadingListRow) => {
+    setTicking(row.id);
+    const res = await setLoadingVerified(row.id, !row.verified_at);
+    setTicking(null);
+    if (res.ok) toast.success(res.message);
+    else toast.error(res.error);
+  };
+  const filtered = Boolean(filters.q) || filters.verified !== "all";
 
   return (
     <Card>
@@ -77,6 +95,19 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
           />
           {pending && typing ? <RingSpinner size={16} className="absolute top-1/2 right-3 -translate-y-1/2 text-slate-500" label="Searching" /> : null}
         </div>
+        {verifiedReady ? (
+          <Select aria-label="Show" value={filters.verified} onChange={(e) => push({ verified: e.target.value, page: 1 })} className="w-full sm:w-44">
+            <option value="all">All loadings</option>
+            <option value="no">Not verified</option>
+            <option value="yes">Verified</option>
+          </Select>
+        ) : null}
+        <Select aria-label="Sort" value={filters.sort} onChange={(e) => push({ sort: e.target.value, page: 1 })} className="w-full sm:w-48">
+          <option value="edited">Last edited first</option>
+          <option value="newest">Newest loading date</option>
+          <option value="oldest">Oldest loading date</option>
+          <option value="number">Loading no.</option>
+        </Select>
       </div>
 
       {loadError ? <p className="m-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{loadError}</p> : null}
@@ -86,10 +117,10 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
         {rows.length === 0 ? (
           <EmptyState
             icon={<Truck />}
-            title={filters.q ? "No loadings match" : "No loadings yet"}
+            title={filters.verified === "no" && !filters.q ? "Every loading is verified" : filtered ? "No loadings match" : "No loadings yet"}
             description={filters.q ? "Try another search." : undefined}
             action={
-              !filters.q ? (
+              !filtered ? (
                 <ButtonLink href="/loadings/new">
                   <Truck /> New loading
                 </ButtonLink>
@@ -97,7 +128,7 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
             }
           />
         ) : (
-          <table className="w-full min-w-[980px] text-sm">
+          <table className="w-full min-w-[1100px] text-sm">
             <thead className="bg-slate-50 text-left text-xs text-slate-500">
               <tr className="border-b border-slate-200">
                 <th className="px-4 py-2.5 font-medium">Loading</th>
@@ -106,6 +137,8 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
                 <th className="px-3 py-2.5 text-right font-medium">Containers</th>
                 <th className="px-3 py-2.5 text-right font-medium">Items amount</th>
                 <th className="px-3 py-2.5 text-right font-medium">Total CNF</th>
+                <th className="px-3 py-2.5 font-medium">Last edited</th>
+                {verifiedReady ? <th className="px-3 py-2.5 font-medium">Verified</th> : null}
                 <th className="px-4 py-2.5 text-right font-medium">
                   <span className="sr-only">Actions</span>
                 </th>
@@ -138,6 +171,27 @@ export function LoadingsList({ rows, total, filters, loadError }: Props) {
                     <span className="mr-1 text-xs font-normal text-slate-500">{row.currency}</span>
                     {fmtMoney(row.grand_total)}
                   </td>
+                  <td className="num px-3 py-3 text-xs whitespace-nowrap text-slate-600">
+                    {inBrowser ? fmtDateTime(row.updated_at) || "—" : null}
+                  </td>
+                  {verifiedReady ? (
+                    <td className="px-3 py-3">
+                      <button
+                        type="button"
+                        disabled={ticking === row.id}
+                        aria-pressed={Boolean(row.verified_at)}
+                        aria-label={`${loadingCode(row)} verified`}
+                        title={row.verified_at ? "Click to mark it not verified" : "Click to mark it verified"}
+                        onClick={() => void toggleVerified(row)}
+                        className="rounded-full disabled:opacity-50"
+                      >
+                        <Badge tone={row.verified_at ? "green" : "amber"}>
+                          {row.verified_at ? <CircleCheck className="size-3" /> : null}
+                          {row.verified_at ? "Verified" : "Not verified"}
+                        </Badge>
+                      </button>
+                    </td>
+                  ) : null}
                   <td className="px-4 py-3">
                     <div className="flex justify-end gap-1">
                       <ButtonLink href={`/loadings/${row.id}`} variant="outline" size="sm">

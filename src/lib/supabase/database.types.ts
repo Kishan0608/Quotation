@@ -229,11 +229,13 @@ export type LoadingRow = {
   grand_total: number;
   quotation_id: string | null;
   source_file: string | null;
+  /** When the loading was ticked Verified (null: not yet). */
+  verified_at: string | null;
   created_at: string;
   updated_at: string;
 };
 
-export type LoadingInsert = Omit<LoadingRow, "id" | "created_at" | "updated_at">;
+export type LoadingInsert = Omit<LoadingRow, "id" | "created_at" | "updated_at" | "verified_at"> & { verified_at?: string | null };
 
 export type DashboardSummary = {
   inventory: {

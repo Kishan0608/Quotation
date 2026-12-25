@@ -82,22 +82,23 @@ describe("mergeLoadingSheets: each file's own cells around its table (container.
   const a = withSide(file("FPP290 BALAJI 5TH SHIPMENT", "MSKU1234567", [["325X5.75MM", 24, 86, 92, 2208, 7912, "840MM"], ["219X5.75MM", 16.5, 58.5, 120, 1980, 7020, "标准"]]), "SKF IRON AND MINING PRIVATE LIMITED", 45646);
   const b = withSide(file("", "TGBU3536857", [["60X4MM", 3.2, 11, 1500, 4800, 16500, "100-150MM"]]), "ANOTHER CLIENT BLOCK", 12000);
   const { sheet } = mergeLoadingSheets([a, b]);
-  // Sheet1: container 1 heading 6, lines 7-8, totals 10; container 2 date 11, heading 15, line 16, totals 18.
+  // Sheet1 (no spare row before a total, 2026-12-19): container 1 heading 6, lines 7-8, totals 9;
+  // container 2 date 10, heading 14, line 15, totals 16.
   const { sheet: s1 } = buildSheet1({ containers: sheet.containers, items: sheet.items, loading_date: sheet.date, title: sheet.title });
   const at = (a: string) => s1.cells[a]?.v ?? s1.cells[a]?.f;
 
   it("the second file's lines keep their own cells (the first file's 总货值 is not on them)", () => {
-    assert.deepEqual([at("A16"), at("E16"), at("F16")], ["60X4MM", "=B16*D16", "=C16*D16"]);
+    assert.deepEqual([at("A15"), at("E15"), at("F15")], ["60X4MM", "=B15*D15", "=C15*D15"]);
   });
 
   it("the client's block is the first file's only; each container's totals row keeps its ACTUAL WEIGHT", () => {
     assert.equal(at("H4"), "SKF IRON AND MINING PRIVATE LIMITED");
     assert.equal(Object.values(s1.cells).some((c) => c.v === "ANOTHER CLIENT BLOCK"), false);
-    assert.deepEqual([at("H10"), at("H18")], ["ACTUAL WEIGHT", "ACTUAL WEIGHT"]);
-    assert.deepEqual([at("J6"), at("J15")], ["HUAXUN-SITC- SHIPPING LINE", "HUAXUN-SITC- SHIPPING LINE"]);
+    assert.deepEqual([at("H9"), at("H16")], ["ACTUAL WEIGHT", "ACTUAL WEIGHT"]);
+    assert.deepEqual([at("J6"), at("J14")], ["HUAXUN-SITC- SHIPPING LINE", "HUAXUN-SITC- SHIPPING LINE"]);
   });
 
   it("every file's 总货值 under the whole table, one after the other", () => {
-    assert.deepEqual([at("E24"), at("F24"), at("E26"), at("F26")], ["总货值：", 45646, "总货值：", 12000]);
+    assert.deepEqual([at("E22"), at("F22"), at("E24"), at("F24")], ["总货值：", 45646, "总货值：", 12000]);
   });
 });

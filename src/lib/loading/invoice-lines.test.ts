@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { invoiceLines, packingBlocks } from "./invoice-lines";
+import { invoiceLines, packingBlocks, withFinalPrices } from "./invoice-lines";
 import { buildInvoiceSheets, invoiceLineRows, letterheadName, syncSheetLines, withRate, withShippingCompany } from "./invoice-sheets";
 import { itemKey } from "./prices";
 import { sheet1Layout, sheet1Virtual } from "./sheet1";
@@ -56,22 +56,27 @@ describe("INVOICE final price: quotation, else previous loading, else list + the
     assert.equal(invoiceLines(sheet1Layout(doc), { quotes: refs([['1"XSCH40', 102]]), loadings: refs([['2"XSCH40', 206]]) }, null).lines[2].final, 307.5);
   });
 
-  it("a line's own typed % (its Diff %) sets its price; the other lines keep the average; quoted lines keep theirs", () => {
+  it("a line's own typed % (its Diff %) sets its price, also over a quotation; the other lines keep theirs", () => {
     const quotes = refs([['1"XSCH40', 102]]);
     const loadings = refs([['2"XSCH40', 206]]);
     const key3 = itemKey('3"XSCH40');
     const { lines, used } = invoiceLines(sheet1Layout(doc), { quotes, loadings }, null, { [key3]: 3.5, [itemKey('1"XSCH40')]: 9 });
-    assert.equal(used, 0.025);
+    assert.equal(used, 0.03, "the average of the lines without their own %: only the 2\" line now");
     // 300 + 3.5% = 310.50; the 1" line keeps its quotation (its own % only counts without one).
-    assert.deepEqual(lines.map((l) => [l.final, l.from]), [[102, "quote"], [206, "prev"], [310.5, "typed"]]);
+    // 300 + 3.5% = 310.50; the 1" line's own 9% wins over its quotation too (2026-12-19): 100 + 9% = 109.
+    assert.deepEqual(lines.map((l) => [l.final, l.from]), [[109, "typed"], [206, "prev"], [310.5, "typed"]]);
     // Over the Increase % box too.
     assert.equal(invoiceLines(sheet1Layout(doc), { quotes, loadings }, 5, { [key3]: 3.5 }).lines[2].final, 310.5);
   });
 
-  it("rounds to the fen as written: 123 + 3.5% = 127.31 (not 127.30)", () => {
+  it("a typed % stays exactly as typed: 123 + 3.5% = 127.305; 1.12 + 12% = 1.2544 (+12.00%, not 11.61%)", () => {
     const one = docOf([item('4"XSCH40', 123, 1)]);
     const { lines } = invoiceLines(sheet1Layout(one), {}, null, { [itemKey('4"XSCH40')]: 3.5 });
-    assert.equal(lines[0].final, 127.31);
+    assert.equal(lines[0].final, 127.305);
+    const cheap = docOf([item('48X4MM', 1.12, 1)]);
+    const l = invoiceLines(sheet1Layout(cheap), {}, null, { [itemKey('48X4MM')]: 12 }).lines[0];
+    assert.equal(l.final, 1.2544);
+    assert.equal(Math.round(l.diff! * 1e4) / 100, 12);
   });
 
   it("no prices known at all: the list price, 0% difference", () => {
@@ -108,7 +113,7 @@ describe("the sheets: INVOICE and Packing List lines, the letterhead", () => {
     const rows = [...invoiceLineRows(wb).keys()];
     assert.equal(rows.length, 2);
     // The headings say pieces and RMB (the template says QNTY IN KGS / AMT IN USD / Total Value in USD).
-    assert.deepEqual([ev("INVOICE", "C14"), ev("INVOICE", "E14")], ["QNTY IN PCS", "AMT IN RMB"]);
+    assert.deepEqual([ev("INVOICE", "C15"), ev("INVOICE", "E15")], ["QNTY IN PCS", "AMT IN RMB"], "the heading one row lower, under an empty line");
     // 1" first (its quotation, 42 RMB), then 2" (list 70 + the average 20% = 84 RMB).
     assert.deepEqual([ev("INVOICE", `B${rows[0]}`), ev("INVOICE", `C${rows[0]}`), ev("INVOICE", `D${rows[0]}`)], ['1"XSCH40', 10, 42]);
     assert.deepEqual([ev("INVOICE", `B${rows[1]}`), ev("INVOICE", `C${rows[1]}`), ev("INVOICE", `D${rows[1]}`)], ['2"XSCH40', 120, 84]);
@@ -121,7 +126,7 @@ describe("the sheets: INVOICE and Packing List lines, the letterhead", () => {
 
     const pl = wb.sheets.find((s) => s.name === "Packing List")!;
     const shown = Object.entries(pl.cells)
-      .filter(([a, c]) => /^B\d+$/.test(a) && /Sheet1!/.test(c.f ?? ""))
+      .filter(([a, c]) => /^B\d+$/.test(a) && /^=\s*(?:""\s*&\s*)?Sheet1!A\d+$/.test(c.f ?? ""))
       .sort(([a], [b]) => Number(a.slice(1)) - Number(b.slice(1)))
       .map(([a]) => String(ev("Packing List", a)));
     assert.equal(shown.length, 5);
@@ -163,7 +168,7 @@ describe("the sheets: INVOICE and Packing List lines, the letterhead", () => {
     assert.equal(ev("INVOICE", total[0]), 70);
   });
 
-  it("the shipping company goes on A1 / A2 of the first 4 sheets, not the C.O", () => {
+  it("the shipping company goes on A1 / A2 of the first 4 sheets and the C.O (2026-12-18)", () => {
     const wb = withShippingCompany(buildInvoiceSheets(buildDoc()), { name: "YIWU HARMONY IMPORT AND EXPORT CO. LTD.", address: "ADD: ROOM NO. 1501A" });
     for (const n of ["Performa", "ACT INV", "INVOICE", "Packing List"]) {
       const s = wb.sheets.find((x) => x.name === n)!;
@@ -171,7 +176,35 @@ describe("the sheets: INVOICE and Packing List lines, the letterhead", () => {
       assert.equal(s.cells.A2.v, "ADD: ROOM NO. 1501A", n);
       assert.equal(s.cells.A1.s?.font, "Bangle", n);
     }
-    assert.notEqual(wb.sheets.find((x) => x.name === "C.O")!.cells.A1.v, "YIWU HARMONY IMPORT AND EXPORT CO. LTD.");
+    assert.equal(wb.sheets.find((x) => x.name === "C.O")!.cells.A1.v, "YIWU HARMONY IMPORT AND EXPORT CO. LTD.");
+    // Sheet1's header date in every "Date:", and the Packing List's weight under its quantity.
+    const doc = { ...buildDoc(), containers: [{ ...box("AAAU1111111"), date: "2026-11-27" }], items: [item('2"XSCH40', 70, 100)] };
+    const synced = syncSheetLines(buildInvoiceSheets(doc), doc);
+    assert.equal(synced.sheets.find((x) => x.name === "ACT INV")!.cells.D7.v, "2026-11-27");
+    const pl = synced.sheets.find((x) => x.name === "Packing List")!;
+    const weight = Object.keys(pl.cells).find((a) => /^A\d+$/.test(a) && pl.cells[a].v === "Weight:");
+    assert.ok(weight, "a Weight: line");
+    assert.equal(evaluate(synced, [sheet1Virtual(doc)])("Packing List", `B${weight!.slice(1)}`), "200.00 KGS");
+    const qty = Object.keys(pl.cells).find((a) => /^A\d+$/.test(a) && pl.cells[a].v === "Quantity:")!;
+    assert.equal(Number(weight!.slice(1)), Number(qty.slice(1)) + 2, "one empty line between Quantity and Weight");
+    assert.equal(evaluate(synced, [sheet1Virtual(doc)])("Packing List", `B${qty.slice(1)}`), "100 PCS");
+    const perf = synced.sheets.find((x) => x.name === "Performa")!;
+    assert.equal(perf.cells.D8.f, "='ACT INV'!D8", "the Performa's invoice no. from ACT INV");
+    const co = synced.sheets.find((x) => x.name === "C.O")!;
+    const rowOfLabel = (re: RegExp) => Object.keys(co.cells).find((a) => /^A\d+$/.test(a) && re.test(String(co.cells[a].v ?? "")))!.slice(1);
+    assert.equal(co.cells[`B${rowOfLabel(/^Invoice No/)}`].f, "='ACT INV'!D8");
+    assert.equal(co.cells[`B${rowOfLabel(/^Container No/)}`].v, "AAAU1111111");
+    assert.equal(co.cells[`B${rowOfLabel(/^Consignee/)}`].f, "='ACT INV'!A8");
     assert.equal(letterheadName(wb), "YIWU HARMONY IMPORT AND EXPORT CO. LTD.");
+  });
+});
+
+describe("Sheet1's RMB/PCS shows the final price; the uploaded one stays as the list price (2026-12-18)", () => {
+  it("a quoted item takes its quotation, the others the average; a typed price stays; again: nothing moves", () => {
+    const items = [item('1"XSCH40', 100, 1), item('2"XSCH40', 200, 1), { ...item('3"XSCH40', 333, 1), price_from: "typed" as const }];
+    const doc = docOf(items);
+    const out = withFinalPrices(items, sheet1Layout(doc), { quotes: refs([['1"XSCH40', 110]]) });
+    assert.deepEqual(out.map((i) => [i.list_price, i.price]), [[100, 110], [200, 220], [undefined, 333]]);
+    assert.equal(withFinalPrices(out, sheet1Layout(docOf(out)), { quotes: refs([['1"XSCH40', 110]]) }), out);
   });
 });

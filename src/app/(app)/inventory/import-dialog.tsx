@@ -2,7 +2,7 @@
 
 import { AlertTriangle, CheckCircle2, FileSpreadsheet, MessageSquareText, Sparkles, UploadCloud } from "lucide-react";
 import type { Workbook } from "exceljs";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { suggestColumns } from "@/app/(app)/import/actions";
 import { Badge } from "@/components/ui/badge";
@@ -19,6 +19,9 @@ import { importInventoryItems, readInventoryText, type TextImportRow } from "./a
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_FILES = 20;
+
+/** How long the AI may check the columns before the headings' reading is used as it is. */
+const AI_WAIT_MS = 6000;
 
 type FileRead = { name: string; workbook: Workbook; result: ImportResult; ai: boolean };
 /** A preview row and the file it came from (several files). */
@@ -144,8 +147,16 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
           // Every sheet's headings named the item, price and quantity columns: no AI request needed.
           const rules = detectInventoryColumns(f.workbook);
           const complete = rules.every((r) => r.columns.description && r.columns.unit_price && r.columns.stock_qty);
-          if (complete && rules.length === visibleSheets(f.workbook).length) return f;
-          const ai = await suggestColumns("inventory", workbookTops(f.workbook));
+          // A sheet of a few notes (or empty rows) is not a list of items: it does not need the AI.
+          const lists = visibleSheets(f.workbook).filter((ws) => ws.actualRowCount >= 3).length;
+          if (complete && rules.length >= lists) return f;
+          // At most a few seconds (the user, 2026-12-19: "too much time reading"): a slow AI leaves
+          // the headings' reading as it is, and the import can go on.
+          const ai = await Promise.race([
+            suggestColumns("inventory", workbookTops(f.workbook)),
+            new Promise<null>((done) => setTimeout(() => done(null), AI_WAIT_MS)),
+          ]);
+          if (!ai) return f;
           const better = ai.ok && ai.data ? withAi(f.workbook, ai.data as ColumnChoice<InventoryField>[]) : null;
           return better ? { ...f, result: better.result, ai: better.found } : f;
         }),
@@ -166,6 +177,28 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
 
 
   const toImport = textRows ? textRows.rows.map((r) => r.data) : (result?.rows.map((r) => r.data) ?? []);
+  // Each Excel row: an item already in inventory (its price now) or a new one, for the preview.
+  const [was, setWas] = useState<{ for: unknown; list: (number | null | undefined)[] } | null>(null);
+  useEffect(() => {
+    if (textRows || !result?.rows.length) return;
+    let stale = false;
+    const rows = result.rows.map((r) => r.data);
+    fetch("/api/inventory/was", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rows), cache: "no-store" })
+      .then(async (res) => {
+        const json = (await res.json().catch(() => ({}))) as { was?: (number | null | "new")[]; error?: string };
+        if (stale) return;
+        if (res.ok && json.was) setWas({ for: result, list: json.was.map((w) => (w === "new" ? undefined : w)) });
+        else toast.error(`Could not check the inventory: ${json.error ?? res.status}`);
+      })
+      .catch((e: unknown) => {
+        if (!stale) toast.error(`Could not check the inventory: ${e instanceof Error ? e.message : String(e)}`);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [result, textRows]);
+  const wasNow = was && was.for === result ? was.list : null;
+  const fileUpdates = wasNow ? wasNow.filter((w) => w !== undefined).length : 0;
   const runImport = async () => {
     if (!toImport.length) return;
     setImporting(true);
@@ -199,7 +232,7 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
               {textRows ? "Change the text" : "Choose other files"}
             </Button>
             <Button onClick={runImport} loading={importing} disabled={!toImport.length || aiBusy}>
-              Import {fmtQty(toImport.length)} items
+              {wasNow && !textRows ? [fileUpdates ? `Update ${fmtQty(fileUpdates)} price${fileUpdates === 1 ? "" : "s"}` : "", toImport.length - fileUpdates ? `add ${fmtQty(toImport.length - fileUpdates)} new` : ""].filter(Boolean).join(", ").replace(/^a/, "A") : `Import ${fmtQty(toImport.length)} items`}
             </Button>
           </>
         ) : null
@@ -323,7 +356,7 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
             <table className="w-full min-w-[640px] text-xs">
               <thead className="sticky top-0 bg-slate-50 text-left text-slate-500">
                 <tr className="border-b border-slate-200">
-                  {["Row", "Items", "Wt (kg)", "Price", "Qty", "Note / Length"].map((h) => (
+                  {["Row", "Items", "Wt (kg)", "Price", "Qty", "Note / Length", "In inventory"].map((h) => (
                     <th key={h} className="px-2 py-2 font-medium">
                       {h}
                     </th>
@@ -331,7 +364,7 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {result.rows.slice(0, 300).map(({ row, data, file, sheet }) => (
+                {result.rows.slice(0, 300).map(({ row, data, file, sheet }, i) => (
                   <tr key={`${file ?? ""}-${sheet ?? ""}-${row}`} className="hover:bg-slate-50">
                     <td className="num px-2 py-1.5 whitespace-nowrap text-slate-400">
                       {file ? `${file} · ` : ""}
@@ -343,6 +376,17 @@ export function ImportDialog({ open, onClose }: { open: boolean; onClose: () => 
                     <td className="num px-2 py-1.5 text-right">{data.unit_price != null ? fmtMoney(data.unit_price) : ""}</td>
                     <td className="num px-2 py-1.5 text-right">{fmtQty(data.stock_qty)}</td>
                     <td className="px-2 py-1.5 text-slate-500">{data.note}</td>
+                    <td className="num px-2 py-1.5 whitespace-nowrap">
+                      {!wasNow ? null : wasNow[i] === undefined ? (
+                        <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700">New</span>
+                      ) : wasNow[i] === data.unit_price ? (
+                        <span className="text-slate-400">Same price</span>
+                      ) : (
+                        <span className="text-slate-600">
+                          {wasNow[i] == null ? "No price" : fmtMoney(wasNow[i]!)} → <b className="text-emerald-700">{data.unit_price != null ? fmtMoney(data.unit_price) : "—"}</b>
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

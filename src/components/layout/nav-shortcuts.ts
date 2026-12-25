@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /** A sidebar page; `group` = the dropdown it sits in (Sales, Masters ...). */
 export type ShortcutItem = { href: string; label: string; group?: string };
@@ -13,7 +13,8 @@ export type ShortcutItem = { href: string; label: string; group?: string };
  * - page: the page's own buttons (N = New, S = Save ...);
  * - sheet: an Excel's sheet tabs: Shift + a tab's first letter opens it, Enter goes into the cells;
  * - cell: the Excel's cells take every key (Shift+C types "C").
- * Esc steps out one level: cell → sheet → page → nav.
+ * Esc steps out one level: cell → sheet → page → nav. ↑ ↓ right after picking a page in the sidebar
+ * go on in the sidebar (the user, 2026-12-24), until the page is clicked or scrolled.
  */
 export type KeyLevel = "nav" | "page" | "sheet" | "cell";
 
@@ -124,6 +125,9 @@ type Base = "nav" | "excel" | "page";
 const CELLS = "[data-excel-cells]";
 const visible = (el: Element) => (el as HTMLElement).getClientRects().length > 0;
 const hasExcel = () => [...document.querySelectorAll("[data-excel-grid]")].some(visible);
+/** Part of the sidebar that is on the screen (it is hidden on a phone). */
+const inSidebar = (el: Element | null) => Boolean(el?.closest('[data-key-zone="nav"]'));
+const sidebarShown = () => [...document.querySelectorAll('[data-key-zone="nav"]')].some(visible);
 const inCells = () => Boolean(document.activeElement?.closest(CELLS));
 const modalOpen = () => Boolean(document.querySelector('dialog[open], [aria-modal="true"], [role="dialog"]'));
 /** An open menu or list (a right-click menu, a ribbon drop-down ...): it takes Esc and letters itself. */
@@ -239,7 +243,16 @@ export function useKeyLevels(items: ShortcutItem[]) {
     [groupOpen, items, here],
   );
   const setGroup = useCallback((group: string, open: boolean) => setGroupOpen((o) => ({ ...o, [group]: open })), []);
-  const toggleGroup = useCallback((group: string) => setGroup(group, !isGroupOpen(group)), [setGroup, isGroupOpen]);
+  // A click on a heading puts the highlight there: ↓ goes on from it.
+  const toggleGroup = useCallback(
+    (group: string) => {
+      setGroup(group, !isGroupOpen(group));
+      setCursor(groupKey(group));
+    },
+    [setGroup, isGroupOpen],
+  );
+  /** The last thing used was the sidebar (a page picked there by click or Enter). */
+  const fromNav = useRef(false);
   const entries = useMemo(() => navEntries(items, isGroupOpen), [items, isGroupOpen]);
   const pointed = cursor ?? here ?? entries[0]?.key ?? null;
 
@@ -255,6 +268,7 @@ export function useKeyLevels(items: ShortcutItem[]) {
     };
     const open = (href: string) => {
       go("page");
+      fromNav.current = true;
       // A page inside a dropdown keeps it open.
       const g = items.find((i) => i.href === href)?.group;
       if (g) setGroup(g, true);
@@ -312,11 +326,25 @@ export function useKeyLevels(items: ShortcutItem[]) {
         return;
       }
       if (now === "cell") return;
+      // ↑ ↓ with the sidebar still in use, though a page is open: on from that page's line.
+      const vertical = e.key === "ArrowDown" || e.key === "ArrowUp";
+      const free = !t || t === document.body || t === document.documentElement;
+      if (now === "page" && vertical && !e.shiftKey && !e.defaultPrevented && (inSidebar(t) || (free && fromNav.current)) && sidebarShown()) {
+        const next = navStep(items, entries, pointed, e.key === "ArrowDown" ? 1 : -1);
+        if (!next) return;
+        e.preventDefault();
+        t?.blur();
+        go("nav");
+        setCursor(next);
+        return;
+      }
       // Typing in a box, or keys a focused control uses itself (Enter / Space on a link or button).
       if (t && t !== document.body && t !== document.documentElement && t.tagName !== "A" && t.tagName !== "BUTTON") return;
       if (t && (t.tagName === "A" || (t.tagName === "BUTTON" && !(now === "sheet" && e.key === "Enter" && t.hasAttribute("data-sheet-tab")))) && (e.key === "Enter" || e.key === " ")) return;
 
       if (now === "nav") {
+        // The highlight moves: a link or heading clicked before must not take the Enter that follows.
+        if (t && inSidebar(t) && (e.key.startsWith("Arrow") || isLetter(e))) t.blur();
         const heading = pointedEntry && !pointedEntry.href ? pointedEntry.group : undefined;
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           const next = navStep(items, entries, pointed, e.key === "ArrowDown" ? 1 : -1);
@@ -408,10 +436,13 @@ export function useKeyLevels(items: ShortcutItem[]) {
     const onPointer = (e: PointerEvent) => {
       const t = e.target instanceof Element ? e.target : null;
       if (!t || t.closest('dialog[open], [aria-modal="true"], [role="dialog"]')) return;
+      fromNav.current = inSidebar(t);
       const inExcel = Boolean(t.closest("[data-excel-grid], [data-excel-cells], [data-sheet-tab]"));
       const zone = t.closest("[data-key-zone]")?.getAttribute("data-key-zone");
       // A dropdown's icon on the strip opens its small menu beside it (data-nav-popup), not the sidebar.
-      const next: Base | null = zone === "nav" && !t.closest("a[href], [data-nav-popup]") ? "nav" : inExcel ? "excel" : zone ? "page" : null;
+      // A page's link: nothing yet. Closing the sidebar while the button is still down takes the link away
+      // from under the mouse, and the click never opens the page (2026-12-25); opening the page closes it.
+      const next: Base | null = zone === "nav" && t.closest("a[href]") ? null : zone === "nav" && !t.closest("[data-nav-popup]") ? "nav" : inExcel ? "excel" : zone ? "page" : null;
       if (next && next !== base) {
         setBase(next);
         if (next !== "nav") setCursor(null);
@@ -419,13 +450,20 @@ export function useKeyLevels(items: ShortcutItem[]) {
       syncSoon();
     };
 
+    // Scrolling the page: the arrows scroll it too from now on.
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.target instanceof Element && inSidebar(e.target))) fromNav.current = false;
+    };
+
     window.addEventListener("keydown", onKey);
+    window.addEventListener("wheel", onWheel, { passive: true });
     document.addEventListener("focusin", syncSoon);
     document.addEventListener("focusout", syncSoon);
     document.addEventListener("pointerdown", onPointer, true);
     return () => {
       timers.forEach(clearTimeout);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("wheel", onWheel);
       document.removeEventListener("focusin", syncSoon);
       document.removeEventListener("focusout", syncSoon);
       document.removeEventListener("pointerdown", onPointer, true);
@@ -439,5 +477,14 @@ export function useKeyLevels(items: ShortcutItem[]) {
     setCursor(null);
   }, []);
 
-  return { level, pointed: level === "nav" ? pointed : null, openNav, closeNav, isGroupOpen, toggleGroup };
+  /** A page clicked in the sidebar: lit at once while it loads; the page already open: back to it. */
+  const pick = useCallback(
+    (href: string) => {
+      if (href === pathname) closeNav();
+      else setCursor(href);
+    },
+    [pathname, closeNav],
+  );
+
+  return { level, pointed: level === "nav" ? pointed : null, openNav, closeNav, pick, isGroupOpen, toggleGroup };
 }

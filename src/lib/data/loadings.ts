@@ -7,7 +7,11 @@ import { escapeLike, quoteValue } from "./like";
 
 type Client = SupabaseClient<Database>;
 
-export type LoadingFilters = { q: string; page: number; pageSize: number };
+/** Which loadings the list shows: every one, the ones ticked Verified, or the ones still to check. */
+export type VerifiedFilter = "all" | "yes" | "no";
+/** The list's order: last edited first unless chosen otherwise (the user, 2026-12-25), by loading date, or by number. */
+export type LoadingSort = "edited" | "newest" | "oldest" | "number";
+export type LoadingFilters = { q: string; page: number; pageSize: number; verified: VerifiedFilter; sort: LoadingSort };
 
 const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v) ?? "";
 const PAGE_SIZES = [25, 50, 100, 200];
@@ -19,25 +23,42 @@ export function parseLoadingFilters(params: Record<string, string | string[] | u
     q: first(params.q).trim().slice(0, 100),
     page: Number.isInteger(page) && page > 0 ? Math.min(page, 10_000) : 1,
     pageSize: PAGE_SIZES.includes(pageSize) ? pageSize : 25,
+    verified: first(params.verified) === "yes" ? "yes" : first(params.verified) === "no" ? "no" : "all",
+    sort: first(params.sort) === "oldest" ? "oldest" : first(params.sort) === "number" ? "number" : first(params.sort) === "newest" ? "newest" : "edited",
   };
 }
 
 const LIST_COLUMNS = "id, loading_no, series, title, party, loading_date, customer_name, currency, items_total, grand_total, containers, invoice_no, updated_at";
 
+/** The database has no `verified_at` yet (migration 20261225000001 not run). */
+export const noVerifiedColumn = (error: { code?: string; message?: string } | null | undefined) =>
+  Boolean(error && (error.code === "42703" || error.code === "PGRST204") && /verified_at/.test(error.message ?? ""));
+
 /** Every search word must appear in the loading no., title, party, client or invoice no. */
 export async function listLoadings(supabase: Client, f: LoadingFilters) {
   const from = (f.page - 1) * f.pageSize;
-  let query = supabase.from("loadings").select(LIST_COLUMNS, { count: "exact" });
+  const list = async (withVerified: boolean) => {
+  let query = supabase.from("loadings").select(withVerified ? `${LIST_COLUMNS}, verified_at` : LIST_COLUMNS, { count: "exact" });
+  if (withVerified && f.verified === "yes") query = query.not("verified_at", "is", null);
+  if (withVerified && f.verified === "no") query = query.is("verified_at", null);
   for (const term of f.q.split(/\s+/).filter(Boolean).slice(0, 6)) {
     const p = quoteValue(`%${escapeLike(term.slice(0, 50))}%`);
     const no = /^\d{1,6}$/.test(term) ? `,loading_no.eq.${Number(term)}` : "";
     query = query.or(`title.ilike.${p},party.ilike.${p},customer_name.ilike.${p},invoice_no.ilike.${p}${no}`);
   }
-  const { data, count, error } = await query.order("loading_no", { ascending: false }).range(from, from + f.pageSize - 1);
-  return { rows: (data ?? []) as unknown as LoadingListRow[], total: count ?? 0, error };
+  const ascending = f.sort === "oldest";
+  if (f.sort === "edited") query = query.order("updated_at", { ascending: false });
+  else if (f.sort !== "number") query = query.order("loading_date", { ascending, nullsFirst: false });
+  // Same date: by number; the id last, so no row shows on two pages.
+  return query.order("loading_no", { ascending }).order("id").range(from, from + f.pageSize - 1);
+  };
+  let res = await list(true);
+  const ready = !noVerifiedColumn(res.error);
+  if (!ready) res = await list(false);
+  return { rows: (res.data ?? []) as unknown as LoadingListRow[], total: res.count ?? 0, error: res.error, verifiedReady: ready };
 }
 
-export type LoadingListRow = Pick<LoadingRow, "id" | "loading_no" | "series" | "title" | "party" | "loading_date" | "customer_name" | "currency" | "items_total" | "grand_total" | "containers" | "invoice_no" | "updated_at">;
+export type LoadingListRow = Pick<LoadingRow, "id" | "loading_no" | "series" | "title" | "party" | "loading_date" | "customer_name" | "currency" | "items_total" | "grand_total" | "containers" | "invoice_no" | "updated_at"> & { verified_at?: string | null };
 
 const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 const numOrNull = (v: unknown) => (v == null || v === "" ? null : Number(v));
@@ -78,7 +99,15 @@ export function toLoadingDoc(r: LoadingRow): LoadingDoc {
 
 export async function getLoading(supabase: Client, id: string) {
   const { data, error } = await supabase.from("loadings").select("*").eq("id", id).maybeSingle();
-  return { loading: data ? { id: data.id, doc: toLoadingDoc(data as LoadingRow), updatedAt: data.updated_at } : null, error };
+  return { loading: data ? { id: data.id, doc: toLoadingDoc(data as LoadingRow), updatedAt: data.updated_at, verifiedAt: (data as LoadingRow).verified_at as string | null | undefined } : null, error };
+}
+
+/** The loading to check next: the not verified one numbered after `afterNo`, else the lowest one left; and how many are left. */
+export async function nextNotVerified(supabase: Client, afterNo: number) {
+  const base = () => supabase.from("loadings").select("id, loading_no, series", { count: "exact" }).is("verified_at", null).order("loading_no", { ascending: true }).limit(1);
+  const [after, all] = await Promise.all([base().gt("loading_no", afterNo), base()]);
+  const next = after.data?.[0] ?? all.data?.[0] ?? null;
+  return { next: next ? { id: next.id, series: next.series || "FPP", loading_no: Number(next.loading_no) } : null, left: all.count ?? 0, error: after.error ?? all.error };
 }
 
 /** The next loading no. of a series: one more than the highest saved in it. */

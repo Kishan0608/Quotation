@@ -6,7 +6,7 @@ import { readQuotationSheets } from "../loading/quotation-file";
 import { sheetRows } from "../loading/read-workbook";
 import { itemColsAround, joinCells, withKindFromNote } from "./item-cells";
 import { boxesToCandidates, type Box } from "./layout";
-import { parseSheets } from "./parse-lines";
+import { parseSheets } from "./tables";
 
 // The user, 2026-12-08: under the ITEM heading the item is in two cells, 2" | FLANGE 30#, and it
 // was read as "2"" alone. Every reader now takes the cells together: "2" FLANGE 30#".

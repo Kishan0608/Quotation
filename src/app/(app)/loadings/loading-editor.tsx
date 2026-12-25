@@ -1,7 +1,7 @@
 "use client";
 
 import { loadCustomerPriceHistory } from "@/app/(app)/quotations/actions";
-import { Container, FileSpreadsheet, Save, Upload } from "lucide-react";
+import { CircleCheck, Container, FileSpreadsheet, Upload } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -9,27 +9,33 @@ import { fetchLiveRate } from "@/components/quotation/exchange-rate";
 import { newKey } from "@/components/quotation/line-utils";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
+import { keepPageAs } from "@/components/ui/fresh-page";
 import { LoadingOverlay } from "@/components/ui/loading-overlay";
+import { SaveState } from "@/components/ui/save-state";
 import type { PriceRefEntry } from "@/lib/data/quotations";
 import { fmtMoney, fmtNumber, parseNumber } from "@/lib/format";
 import { invoiceNoFor } from "@/lib/loading/calc";
-import { codeInTitle, loadingCode, parseLoadingCode, titleWithCode } from "@/lib/loading/code";
-import { blankContainer, lengthsFor, titleMarkWords, withPartyDetails } from "@/lib/loading/defaults";
-import { ACT, buildInvoiceSheets, fixedUsdAmount, containerCharge, growTableSheet, withConsigneeLook, invoiceLineRows, lockedArea, sameChargeRow, nextInvoiceSheets, letterheadName, rateOf, syncSheetLines, takesGoodsValue, withContainers, withGoodsValue, withoutPanelLines, withoutRateCell, withRate, withShippingCompany } from "@/lib/loading/invoice-sheets";
+import { useAutosave } from "@/lib/use-autosave";
+import { applyConsigneeToSheets, clientInDetails, consigneeOnSheets, sameCompany, withConsigneeAddress } from "@/lib/loading/consignee";
+import { customerConsigneeText, priceLines, sheetsFrom, withLastDetails, withLoadingFile } from "@/lib/loading/from-file";
+import { codeInTitle, loadingCode, parseLoadingCode, shortRef, titleWithCode } from "@/lib/loading/code";
+import { blankContainer, lengthsFor, titleMarkWords } from "@/lib/loading/defaults";
+import { ACT, buildInvoiceSheets, containerCharge, growTableSheet, invoiceLineRows, lockedArea, sameChargeRow, letterheadName, rateOf, syncSheetLines, takesGoodsValue, withContainers, withoutPanelLines, withoutRateCell, withRate, withShippingCompany } from "@/lib/loading/invoice-sheets";
 import type { LoadingFileRead } from "@/lib/loading/read-file";
 import { checkNote } from "@/lib/loading/scan-check";
 import { inrRateOf, inrSheetName, inrSheetOf, syncInrSheet, withoutInrSheet } from "@/lib/loading/sheet2";
-import { applyClientPrices, clientLength, itemKey, keepsChinaLengths, keptLength, priceBook, type PriceBook } from "@/lib/loading/prices";
-import { buildSheet1, SHEET1_FIELDS, sheet1Virtual, type ItemField } from "@/lib/loading/sheet1";
+import { clientLength, itemKey, keepsChinaLengths, keptLength, priceBook, type PriceBook } from "@/lib/loading/prices";
+import { englishText } from "@/lib/loading/english";
+import { buildSheet1, SHEET1_FIELDS, sheet1Layout, sheet1Virtual, type ItemField } from "@/lib/loading/sheet1";
 import { isBlankItem, needsPrice, priceFromText, type KeyedItem } from "@/lib/loading/sheet-lines";
 import { fillThickness, findStockItem } from "@/lib/loading/thickness";
 import type { CustomerPick } from "@/lib/customers/schema";
 import { companyKey, type ShippingCompanyPick } from "@/lib/shipping/schema";
-import { invoiceLines, type PriceRefs } from "@/lib/loading/invoice-lines";
+import { invoiceLines, priceRefFor, withFinalPrices, type PriceRefs } from "@/lib/loading/invoice-lines";
 import type { PickerItem } from "@/lib/inventory/types";
 import type { LoadingContainer, LoadingDoc, LoadingItem } from "@/lib/loading/types";
 import { evaluate, evaluateFormula, parseAddr, resolveNames, unresolveNames, type VirtualSheet, type WbCell, type Workbook } from "@/lib/loading/workbook";
-import { importOldLoadingsFromDisk, loadingStart, loadPartyDefaults, oldLoadingsOnDisk, saveLoading, type PartyDefaults } from "./actions";
+import { importOldLoadingsFromDisk, loadingStart, loadPartyDefaults, oldLoadingsOnDisk, saveLoading, setLoadingVerified, type PartyDefaults } from "./actions";
 import { ChinaFileDialog } from "./china-file-dialog";
 import { AddQuotationButton } from "./quotation-pick";
 import { LoadingRibbonFields, type ConsigneeOption } from "./ribbon-fields";
@@ -37,15 +43,13 @@ import { ExcelTabs, WorkbookGrid, type CellNote, type MenuItem } from "./workboo
 
 type Party = { party: string; title: string; customer_name: string; consignee: string };
 type PriceRefEntryLike = { price: number; ref?: string | null; date?: string | null };
-type Props = { id: string | null; initial: LoadingDoc; parties: Party[]; companies?: ShippingCompanyPick[] };
+/** `verifiedAt`: when it was ticked Verified, null not yet. */
+type Props = { id: string | null; initial: LoadingDoc; parties: Party[]; companies?: ShippingCompanyPick[]; verifiedAt?: string | null };
 
 /** The loading while it is edited: items keyed to their rows on Sheet1, and its invoice sheets. */
-/**
- * `increase_pct`: the INVOICE's typed price increase (Increase % box; null = the average), saved in
- * sheets.increasePct; `line_pct`: a line's own % typed in its Diff % (by line key), in sheets.linePct.
- */
-type Doc = Omit<LoadingDoc, "items" | "sheets"> & { items: KeyedItem[]; sheets: Workbook; increase_pct: number | null; line_pct: Record<string, number> };
-type Snapshot = Pick<Doc, "items" | "containers" | "sheets" | "title" | "client_info" | "client_info_2" | "shipping_line" | "container_type" | "increase_pct" | "line_pct">;
+/** `line_pct`: a line's own % typed in its Diff % (by line key), saved in sheets.linePct. */
+type Doc = Omit<LoadingDoc, "items" | "sheets"> & { items: KeyedItem[]; sheets: Workbook; line_pct: Record<string, number> };
+type Snapshot = Pick<Doc, "items" | "containers" | "sheets" | "title" | "client_info" | "client_info_2" | "shipping_line" | "container_type" | "line_pct">;
 
 const SHEET1 = "Sheet1";
 /** The sheets of the user's loading files; any other sheet is one the user added with the + tab. */
@@ -55,10 +59,10 @@ const BAD_NAME = /[:\\/?*[\]]/;
 /** A sheet name as formulas write it: 'My sheet'!A1 when it has more than letters / digits. */
 const refName = (name: string) => (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`);
 const withKeys = (items: LoadingItem[]): KeyedItem[] => items.map((i) => ({ ...i, key: newKey() }));
-const stripKeys = ({ increase_pct, line_pct, ...d }: Doc): LoadingDoc => ({
+const stripKeys = ({ line_pct, ...d }: Doc): LoadingDoc => ({
   ...d,
-  // The typed increase and the lines' own % go with the sheets (no column of their own).
-  sheets: { ...d.sheets, increasePct: increase_pct, linePct: Object.keys(line_pct).length ? line_pct : undefined },
+  // The lines' own % go with the sheets (no column of their own).
+  sheets: { ...d.sheets, increasePct: undefined, linePct: Object.keys(line_pct).length ? line_pct : undefined },
   items: d.items
     .filter((i) => !isBlankItem(i))
     .map((i) => {
@@ -68,10 +72,7 @@ const stripKeys = ({ increase_pct, line_pct, ...d }: Doc): LoadingDoc => ({
     }),
 });
 const blankItem = (container: number): KeyedItem => ({ key: newKey(), description: "", weight_kg: null, price: null, qty: null, length: "", actual_weight: "", container });
-/** Lines whose price follows the rule (not typed, not as on an old file). */
-const followsRule = (i: LoadingItem) => i.price_from !== "typed" && i.price_from !== "file";
-const cleanTitle = (t: string) => t.replace(/[（(]\s*LOADING[^)）]*[)）]?\s*$/i, "").replace(/[（(]\s*$/, "").trim();
-const snapshot = (d: Doc): Snapshot => ({ items: d.items, containers: d.containers, sheets: d.sheets, title: d.title, client_info: d.client_info, client_info_2: d.client_info_2, shipping_line: d.shipping_line, container_type: d.container_type, increase_pct: d.increase_pct, line_pct: d.line_pct });
+const snapshot = (d: Doc): Snapshot => ({ items: d.items, containers: d.containers, sheets: d.sheets, title: d.title, client_info: d.client_info, client_info_2: d.client_info_2, shipping_line: d.shipping_line, container_type: d.container_type, line_pct: d.line_pct });
 
 /** Sets one cell of a sheet (keeping its style), as a new workbook. */
 function setCell(wb: Workbook, sheetName: string, a: string, cell: WbCell | null): Workbook {
@@ -86,29 +87,12 @@ function setCell(wb: Workbook, sheetName: string, a: string, cell: WbCell | null
     }),
   };
 }
-const cellValue = (wb: Workbook, sheetName: string, a: string) => wb.sheets.find((s) => s.name === sheetName)?.cells[a]?.v;
-const customerConsigneeText = (c: CustomerPick) => {
-  const addr = (c.address ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return [c.name.trim(), ...addr].filter(Boolean).join("\n");
+/** Sheet1's RMB/PCS at the final prices (the uploaded price kept as the list price). */
+const priced = (d: Doc, refs: PriceRefs): Doc => {
+  const items = withFinalPrices(d.items, sheet1Layout(d), refs, null, d.line_pct);
+  return items === d.items ? d : { ...d, items };
 };
-const sheetConsigneeText = (wb: Workbook, fallback = "") =>
-  [cellValue(wb, ACT, "A8"), cellValue(wb, ACT, "A9"), cellValue(wb, ACT, "A10")].map((x) => String(x ?? "").trim()).filter(Boolean).join("\n") || fallback;
-function applyConsigneeToSheets(wb: Workbook, text: string, onlyWhenEmpty = false): Workbook {
-  const parts = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const [c1, c2, c3] = [parts[0] ?? "", parts[1] ?? "", parts.slice(2).join(", ")];
-  let out = wb;
-  for (const sName of [ACT, "Performa"]) {
-    const sh = out.sheets.find((s) => s.name === sName);
-    if (!sh || sh.cells.A8?.f) continue;
-    if (onlyWhenEmpty && String(sh.cells.A8?.v ?? "").trim()) continue;
-    out = setCell(out, sName, "A8", { v: c1 });
-    out = setCell(out, sName, "A9", { v: c2 });
-    out = setCell(out, sName, "A10", { v: c3 });
-  }
-  // The name dark, the address light and small, on the first 4 sheets.
-  return withConsigneeLook(out);
-}
-
+const cellValue = (wb: Workbook, sheetName: string, a: string) => wb.sheets.find((s) => s.name === sheetName)?.cells[a]?.v;
 /** What was typed in a Sheet1 cell, as text / as a number (a sum like =12*3 is worked out). */
 const typedText = (cell: WbCell | null) => (cell?.f ?? (cell?.v == null ? "" : String(cell.v))).trim();
 function typedNumber(cell: WbCell | null): number | null | undefined {
@@ -152,7 +136,10 @@ function leftOutNote(left: { name: string; why: string }[]) {
 /** The reader's own message for a file it can't take (too big, wrong kind, empty), else `fallback`. */
 const fileError = (e: unknown, fallback: string) => (e instanceof Error && e.name === "LoadingFileError" ? e.message : fallback);
 
-export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
+export function LoadingEditor({ id: openedId, initial, parties, companies = [], verifiedAt }: Props) {
+  /** A new loading's id after its first save: the page stays as it is (the user, 2026-12-25: "like a google sheet"). */
+  const [madeId, setMadeId] = useState<string | null>(null);
+  const id = openedId ?? madeId;
   const router = useRouter();
   // A "1 USD = RMB" rate cell from before goes: its rate is typed into the formulas, as on the user's files.
   // A saved loading opens with no item lines on the INVOICE / Packing List (the user, 2026-12-08:
@@ -160,8 +147,8 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
   const [doc, setDoc] = useState<Doc>(() => ({
     ...initial,
     items: withKeys(initial.items),
-    sheets: withoutPanelLines(withoutRateCell(initial.sheets ?? buildInvoiceSheets(initial), initial.usd_rate)),
-    increase_pct: typeof initial.sheets?.increasePct === "number" ? initial.sheets.increasePct : null,
+    // A consignee that has only its name gets the address of the client's details on Sheet1 (2026-12-25).
+    sheets: withConsigneeAddress(withoutPanelLines(withoutRateCell(initial.sheets ?? buildInvoiceSheets(initial), initial.usd_rate)), { clientInfo: initial.client_info }),
     line_pct: Object.fromEntries(Object.entries(initial.sheets?.linePct ?? {}).filter(([, v]) => typeof v === "number" && Number.isFinite(v))),
   }));
   const [history, setHistory] = useState<{ past: Snapshot[]; future: Snapshot[] }>({ past: [], future: [] });
@@ -240,13 +227,16 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
   const [syncedRefs, setSyncedRefs] = useState<PriceRefs | null>(null);
   if (syncedRefs !== priceRefs) {
     setSyncedRefs(priceRefs);
-    setDoc((d) => ({ ...d, sheets: syncSheetLines(d.sheets, d, priceRefs) }));
+    setDoc((d) => {
+      const p = priced(d, priceRefs);
+      return { ...p, sheets: syncSheetLines(p.sheets, p, priceRefs) };
+    });
   }
   // Beside the INVOICE on the screen (not in the download): how each line's unit price (the final RMB price) was found.
   const invoicePrices = useMemo(() => {
-    const { lines: invLines, average, used } = invoiceLines(sheet1.layout, priceRefs, doc.increase_pct, doc.line_pct);
+    const { lines: invLines, average, used } = invoiceLines(sheet1.layout, priceRefs, null, doc.line_pct);
     return { byRow: new Map(invLines.map((l) => [l.rows[0], l])), average, used };
-  }, [sheet1.layout, priceRefs, doc.increase_pct, doc.line_pct]);
+  }, [sheet1.layout, priceRefs, doc.line_pct]);
   const invoiceRows = useMemo(() => invoiceLineRows(doc.sheets), [doc.sheets]);
   const sheet1RefCols = useMemo(() => {
     const heads = new Set(sheet1.layout.blocks.map((b) => b.headRow));
@@ -256,15 +246,18 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       if (!b || b.k !== "item") return null;
       const it = itemByKey.get(b.key);
       if (!it?.description.trim()) return null;
-      const hit = map.get(itemKey(it.description, it.length)) ?? map.get(itemKey(it.description));
+      const hit = priceRefFor(map, it, it.list_price ?? it.price);
       if (!hit) return null;
-      const text = hit.ref ? `¥${fmtMoney(hit.price)} (${hit.ref})` : `¥${fmtMoney(hit.price)}`;
+      // Only the price and the quotation's number; the whole name shows under the mouse.
+      const no = shortRef(hit.ref ?? "");
+      const text = no ? `¥${fmtMoney(hit.price)} (${no})` : `¥${fmtMoney(hit.price)}`;
       const title = [hit.ref, `¥${fmtMoney(hit.price)}`, hit.date].filter(Boolean).join(" · ");
       return { text, title };
     };
     // After the sheet's own columns (after the file's client / shipping block when it has one), or
     // where the user dragged them to compare the rates (2026-12-07; only on the screen, until reload).
     const end = sheet1.sheet.cols;
+    // Both columns always stand there (the user, 2026-12-25); a cell has a price only when it is certain.
     return [
       { col: refAt["Prev. Quote"] ?? end, label: "Prev. Quote", width: 150, headAt: (r: number) => heads.has(r), cell: (r: number) => lookup(quoteRefs, r) },
       { col: refAt["Prev. Loading"] ?? end, label: "Prev. Loading", width: 150, headAt: (r: number) => heads.has(r), cell: (r: number) => lookup(priceHistory?.loadings, r) },
@@ -279,15 +272,21 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
     });
   }, []);
 
+  /** Changes made by the user so far: each new one is saved by itself (useAutosave). */
+  const [edits, setEdits] = useState(0);
+
   /** A change that Ctrl+Z can undo. */
   const commit = useCallback((change: (d: Doc) => Doc) => {
+    setEdits((n) => n + 1);
     setDoc((d) => {
       let next = change(d);
       if (next !== d) {
+        // Items, containers or a line's % changed: Sheet1's prices are the final ones again.
+        if (next.items !== d.items || next.containers !== d.containers || next.line_pct !== d.line_pct) next = priced(next, priceRefsRef.current);
         if (next.items !== d.items || next.containers !== d.containers) {
           next = { ...next, sheets: syncInrSheet(syncSheetLines(next.sheets, next, priceRefsRef.current), next) };
-        } else if (next.increase_pct !== d.increase_pct || next.line_pct !== d.line_pct) {
-          // A typed Increase %: the INVOICE's prices of the items with no quotation / previous loading follow it.
+        } else if (next.line_pct !== d.line_pct) {
+          // A line's own %: its price on the INVOICE follows it.
           next = { ...next, sheets: syncSheetLines(next.sheets, next, priceRefsRef.current) };
         } else if (next.sheets !== d.sheets && rateOf(next.sheets) !== rateOf(d.sheets)) {
           // A new USD rate typed into ACT INV: the INVOICE's unit prices follow it.
@@ -309,12 +308,12 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       return s1 == null ? null : (invoicePrices.byRow.get(s1) ?? null);
     };
     const ref = (p: PriceRefEntryLike | null | undefined) =>
-      p ? { text: p.ref ? `¥${fmtMoney(p.price)} (${p.ref})` : `¥${fmtMoney(p.price)}`, title: [p.ref, p.date].filter(Boolean).join(" · ") || undefined } : null;
+      p ? { text: shortRef(p.ref ?? "") ? `¥${fmtMoney(p.price)} (${shortRef(p.ref ?? "")})` : `¥${fmtMoney(p.price)}`, title: [p.ref, p.date].filter(Boolean).join(" · ") || undefined } : null;
     const pct = `${(invoicePrices.used * 100).toFixed(2)}%`;
     const FROM = {
       quote: "the quotation",
       prev: "the previous loading",
-      average: doc.increase_pct != null ? `the list price + the typed increase (${pct})` : `the list price + the average difference (${pct})`,
+      average: `the list price + the average difference (${pct})`,
       typed: "the list price + this line's own %",
     } as const;
     // A line with no quotation / previous loading price: its Diff % can be typed (the user, 2026-12-18:
@@ -327,7 +326,9 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
         const line_pct = { ...d.line_pct };
         if (t) line_pct[key] = Math.round(n * 1e4) / 1e4;
         else delete line_pct[key];
-        return { ...d, line_pct };
+        // A typed % takes over from a unit price typed before: back to the list price to work from.
+        const items = d.items.map((it) => (it.price_from === "typed" && itemKey(it.description, it.length) === key ? { ...it, price: it.list_price ?? it.price, price_from: "file" as const } : it));
+        return { ...d, line_pct, items };
       });
     };
     const diffCell = (r: number) => {
@@ -336,7 +337,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       if (d == null || !l) return null;
       const text = `${d >= 0 ? "+" : ""}${(d * 100).toFixed(2)}%`;
       const title = `Unit price ¥${fmtMoney(l.final ?? 0)} against the list price${l.from ? `, from ${FROM[l.from]}` : ""}`;
-      if (l.from !== "average" && l.from !== "typed") return { text, title };
+      // Every line's Diff % can be typed (2026-12-19), its unit price follows.
       const own = doc.line_pct[l.key];
       return {
         text,
@@ -352,18 +353,20 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       // No Final column (the user, 2026-12-18): the final price is the INVOICE's UNIT PRICE itself, in RMB.
       { col: 5, label: "Diff %", width: 80, headAt: isHead, cell: diffCell },
     ];
-  }, [invoiceRows, invoicePrices, doc.increase_pct, doc.line_pct, commit]);
+  }, [invoiceRows, invoicePrices, doc.line_pct, commit]);
   const undo = () => {
     const prev = history.past[history.past.length - 1];
     if (!prev) return;
     setHistory((h) => ({ past: h.past.slice(0, -1), future: [snapshot(doc), ...h.future] }));
     setDoc((d) => ({ ...d, ...prev }));
+    setEdits((n) => n + 1);
   };
   const redo = () => {
     const next = history.future[0];
     if (!next) return;
     setHistory((h) => ({ past: [...h.past, snapshot(doc)], future: h.future.slice(1) }));
     setDoc((d) => ({ ...d, ...next }));
+    setEdits((n) => n + 1);
   };
 
   // A new loading starts with today's USD -> RMB rate in ACT INV's freight and USD amount.
@@ -405,15 +408,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
     if (parsed.series !== doc.series || parsed.loading_no !== doc.loading_no) setNameOrDate(parsed);
   };
 
-  /**
-   * The price rule on the lines that follow it (or on the lines `only` names): the uploaded file's
-   * own price, else the quotation uploaded here (`q`), else red. `stock`: lines typed or picked from
-   * the inventory, which take the quotation's price, else the inventory's.
-   */
-  const price = <T extends LoadingItem>(items: T[], q: PriceBook | null, only?: Set<number>, stock?: Set<number>): T[] => {
-    const ruled = applyClientPrices(items, q ?? new Map(), stock);
-    return ruled.map((r, k) => ((only ? only.has(k) : followsRule(items[k])) ? { ...items[k], price: r.price, price_from: r.price_from, price_ref: r.price_ref } : items[k]));
-  };
+  const price = priceLines;
 
   /** Copies inventory details (weight, China/inventory price, length, thickness) onto a line, keeping any fields in `skip`. */
   const withStockFields = (line: KeyedItem, match: PickerItem, skip?: Set<ItemField>): KeyedItem => {
@@ -464,47 +459,34 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
     };
   }, [defaultsFor, initial.party, id, initial.loading_no]);
 
-  // Customer's per-item previous quotations & loadings (shown blurred next to Sheet1, never exported).
-  const histMarks = titleMarkWords(doc.title);
-  const histMark = histMarks[0] ?? "";
-  const histA8 = String(cellValue(doc.sheets, ACT, "A8") ?? "").trim();
-  const histConsLine = doc.consignee.split(/\r?\n/)[0]?.trim() ?? "";
-  const histCustomer = (doc.customer_name.trim() || histA8 || histConsLine || doc.party.trim() || histMark).slice(0, 200);
-  const histParty = (doc.party.trim() || histMark).slice(0, 120);
+  // The client's own previous quotations and loadings per item (beside Sheet1, never exported; the final prices use them).
+  const histCompanies = [doc.customer_name, String(cellValue(doc.sheets, ACT, "A8") ?? "")].map((n) => n.trim().slice(0, 200)).filter(Boolean).join("\n");
+  const histParty = doc.party.trim().slice(0, 120);
   const histBefore = doc.loading_no;
   const histDate = /^\d{4}-\d{2}-\d{2}$/.test(doc.loading_date ?? "") ? doc.loading_date : null;
-  const histExtraKey = [doc.customer_name, histA8, histConsLine, doc.party, ...histMarks].map((s) => s.trim()).filter(Boolean).join("|");
+  const histKey = histCompanies || histParty ? JSON.stringify([histCompanies, histParty, histBefore, histDate]) : "";
+  /** The client the prices on the screen were read for; until they are, the automatic save waits. */
+  const [histFor, setHistFor] = useState("");
+  const histShown = useRef("");
   useEffect(() => {
-    if (!histCustomer && !histParty && !histExtraKey) {
-      setPriceHistory(null);
-      return;
-    }
-    const extraTerms = [...new Set(histExtraKey.split("|").map((s) => s.slice(0, 200)).filter(Boolean))].slice(0, 12);
     let stale = false;
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       // Prices from before this loading only: earlier shipments, quotations up to its date.
-      void loadCustomerPriceHistory({ customerName: histCustomer || histParty, contactPerson: histParty, extraTerms, exceptLoadingId: id, beforeLoadingNo: histBefore || null, onOrBefore: histDate, party: histParty || null, partyKnown: Boolean(id) }).then((res) => {
-        if (stale || !res.ok) return;
-        setPriceHistory({ quotes: new Map(res.data.quotes), loadings: new Map(res.data.loadings) });
-      });
+      const res = histKey
+        ? await loadCustomerPriceHistory({ companies: histCompanies.split("\n").filter(Boolean), party: histParty, exceptLoadingId: id, beforeLoadingNo: histBefore || null, onOrBefore: histDate }).catch(() => null)
+        : null;
+      if (stale) return;
+      if (res?.ok) setPriceHistory({ quotes: new Map(res.data.quotes), loadings: new Map(res.data.loadings) });
+      // Not read: another client's prices never stay on the screen.
+      else if (histShown.current !== histKey) setPriceHistory(null);
+      histShown.current = histKey;
+      setHistFor(histKey);
     }, 150);
     return () => {
       stale = true;
       clearTimeout(timer);
     };
-  }, [histCustomer, histParty, histExtraKey, id, histBefore, histDate]);
-
-  /**
-   * A new loading's sheets: the party's last loading's (as the user copies the last file), else the
-   * template. This loading's fixed USD Amount (the China file's 总货值) stays, unless `keepUsd` is false.
-   */
-  const sheetsFrom = (d: PartyDefaults | null, next: Doc, keepUsd = true): Workbook => {
-    const r = rateOf(next.sheets);
-    const base = { ...stripKeys(next), usd_rate: typeof r === "number" ? r : next.usd_rate, invoice_no: invoiceNoFor(next.loading_no, next.loading_date), bl_no: "", invoice_date: null };
-    const built = d?.last ? nextInvoiceSheets(d.last.sheets ?? buildInvoiceSheets(d.last), base, d.last.containers.length) : buildInvoiceSheets(base);
-    const usd = keepUsd ? fixedUsdAmount(next.sheets) : null;
-    return usd != null ? withGoodsValue(built, usd) : built;
-  };
+  }, [histKey, histCompanies, histParty, id, histBefore, histDate]);
 
   /** Another party picked: on a new loading its last loading's sheets and details; its prices. */
   const pickParty = async (party: string) => {
@@ -518,8 +500,8 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
     commit((cur) => {
       let next: Doc = { ...cur, party };
       if (d?.last && !id) {
-        next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items: next.items, sheets: next.sheets, increase_pct: next.increase_pct, line_pct: next.line_pct };
-        next.sheets = sheetsFrom(d, next);
+        next = withLastDetails(next, d.last, d.partyNextNo);
+        next.sheets = withConsigneeAddress(sheetsFrom(d.last, next), { clientInfo: next.client_info });
       }
       return { ...next, items: price(next.items, quote?.book ?? null) };
     });
@@ -535,7 +517,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
   const onChinaFiles = async (files: File[]): Promise<boolean> => {
     setBusy("file");
     try {
-      const [{ readLoadingFiles }, { readInvoiceWorkbookSheets, readLoadingWorkbook }, { mergeLoadingSheets }] = await Promise.all([
+      const [{ readLoadingFiles }, { readInvoiceWorkbookSheets, readLoadingWorkbook }, { mergeLoadingSheets, newestVersions }] = await Promise.all([
         import("@/lib/loading/read-file"),
         import("@/lib/loading/read-workbook"),
         import("@/lib/loading/merge-sheets"),
@@ -544,7 +526,10 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       // files add their containers; the first file with them gives the name and client details.
       const { reads, failed } = await readLoadingFiles(files, "loading");
       const found = reads.map((r) => ({ r, sheet: readLoadingWorkbook(r.wb) }));
-      const withTable = found.flatMap((x) => (x.sheet ? [{ r: x.r, sheet: x.sheet }] : []));
+      const tables = found.flatMap((x) => (x.sheet ? [{ r: x.r, sheet: x.sheet }] : []));
+      // A file and its REVISED one: only the newest, or the goods would count twice.
+      const { kept, older } = newestVersions(tables.map((x) => ({ name: x.r.label, sheet: x.sheet, modified: files.find((f) => f.name === x.r.label)?.lastModified })));
+      const withTable = kept.map((k) => tables[k]);
       const noTable = found.filter((x) => !x.sheet).map((x) => ({ name: x.r.label, why: "no item table found (ITEMS and QTY headings)" }));
       if (!withTable.length) {
         const scanned = reads.some((r) => r.how !== "file");
@@ -562,9 +547,9 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
           break;
         }
       }
-      const upperConsignee = sheetConsigneeText(doc.sheets, doc.consignee);
-      const fileConsignee = fileSheets ? sheetConsigneeText(fileSheets, "") : "";
-      const fileCustName = sheet.clientInfo[0] || fileConsignee.split(/\r?\n/)[0] || "";
+      const upperConsignee = consigneeOnSheets(doc.sheets, doc.consignee);
+      const fileConsignee = fileSheets ? consigneeOnSheets(fileSheets, "") : "";
+      const fileCustName = clientInDetails(sheet.clientInfo.join("\n")) || fileConsignee.split(/\r?\n/)[0] || "";
       let start = await loadingStart({ title: sheet.title, customerName: fileCustName });
       // No loading saved in the panel yet, so the customer's last loading (its consignee, letterhead,
       // charges, prices) can't come. The old loadings of Client Loading Details (on this PC) go in
@@ -594,18 +579,9 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       const party = fileParty || (!doc.party.trim() ? markFallback : doc.party.trim());
       const loadingNo = !id && sheet.loadingNo ? sheet.loadingNo : doc.loading_no;
       const series = !id && sheet.series ? sheet.series : doc.series;
-      const histWho = (matchedCust?.name || fileCustName || party || markFallback || upperConsignee.split(/\r?\n/)[0] || "").slice(0, 200);
-      const extraTerms = [...new Set([matchedCust?.name, fileCustName, party, ...markWords].map((s) => s?.trim().slice(0, 200)).filter((s): s is string => Boolean(s)))].slice(0, 12);
-      const [d, histRes] = await Promise.all([
-        party ? defaultsFor(party, id, loadingNo) : Promise.resolve(null),
-        histWho || extraTerms.length
-          ? loadCustomerPriceHistory({ customerName: histWho || party, contactPerson: (party || markFallback).slice(0, 120), extraTerms, exceptLoadingId: id, beforeLoadingNo: loadingNo || null, onOrBefore: sheet.date ?? doc.loading_date ?? null, party: party || null, partyKnown: Boolean(start.ok && start.data.guess) })
-          : Promise.resolve(null),
-      ]);
+      const d = party ? await defaultsFor(party, id, loadingNo) : null;
       partyRef.current = party.trim().toLowerCase();
       setDefaults(d);
-      // The saved quotations and loadings show beside Sheet1 (Prev. Quote / Prev. Loading); they never set a price.
-      if (histRes?.ok) setPriceHistory({ quotes: new Map(histRes.data.quotes), loadings: new Map(histRes.data.loadings) });
       const read: LoadingItem[] = lengthsFor(
         // Each line as its own file has it: China prices from a China file, the client's from a client file.
         sheet.items.map(({ china, ...i }) => ({ ...i, china_price: china ? i.price : (i.china_price ?? null), price: china ? null : i.price, price_from: china ? undefined : "file" })),
@@ -619,47 +595,24 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       const finalConsignee = d?.last?.consignee?.trim() || custText || fileConsignee || upperConsignee;
       // Sheet2 (Sheet1 in INR) only when it is ticked: it comes back, at its rate, after the file's sheets.
       const inr = inrRateOf(doc.sheets);
-      commit((cur) => {
-        const curUpper = sheetConsigneeText(cur.sheets, cur.consignee) || upperConsignee;
-        const resolvedConsignee = d?.last?.consignee?.trim() || custText || fileConsignee || curUpper;
-        let next: Doc = {
-          ...cur,
-          loading_no: loadingNo,
-          series,
-          party,
-          title: cleanTitle(sheet.title) || cur.title,
-          loading_date: sheet.date ?? cur.loading_date,
-          containers,
+      commit((cur) =>
+        withLoadingFile<KeyedItem, Doc>(cur, {
+          sheet,
+          fileSheets,
           items,
-          customer_name: matchedCust?.name || fileCustName || (!fileParty && !fileConsignee ? cur.customer_name : "") || resolvedConsignee.split(/\r?\n/)[0] || party || "",
-          consignee: resolvedConsignee,
-          // Sheet1's right side as the uploaded file has it: the client's lines, the shipping line,
-          // B/L number and container type (the user, 2026-12-07).
-          client_info: sheet.clientInfo.join("\n").slice(0, 2000),
-          client_info_2: sheet.clientInfo2.join("\n").slice(0, 2000),
-          shipping_line: sheet.shippingLine.slice(0, 200),
-          container_type: sheet.containerType || cur.container_type,
-          bl_no: sheet.blNo ? sheet.blNo.slice(0, 200) : cur.bl_no,
-        };
-        if (fileSheets) {
-          next.sheets = withoutRateCell(fileSheets, next.usd_rate ?? doc.usd_rate);
-          if (resolvedConsignee) next.sheets = applyConsigneeToSheets(next.sheets, resolvedConsignee, true);
-          next.sheets = syncSheetLines(withContainers(next.sheets, next), next, priceRefsRef.current);
-        } else if (!id) {
-          if (d?.last) next = { ...withPartyDetails({ ...stripKeys(next), sheets: null }, d.last, d.partyNextNo), items, sheets: next.sheets, increase_pct: next.increase_pct, line_pct: next.line_pct };
-          if (!next.consignee.trim() && resolvedConsignee) next.consignee = resolvedConsignee;
-          next.sheets = sheetsFrom(d, next, false);
-          if (next.consignee.trim()) next.sheets = applyConsigneeToSheets(next.sheets, next.consignee, true);
-        } else {
-          next.sheets = syncSheetLines(withContainers(next.sheets, next), next, priceRefsRef.current);
-          if (resolvedConsignee) next.sheets = applyConsigneeToSheets(next.sheets, resolvedConsignee, true);
-        }
-        // The file's 总货值 is the USD Amount at the bottom, fixed (the user, 2026-12-08).
-        if (sheet.goodsUsd != null) next.sheets = withGoodsValue(next.sheets, sheet.goodsUsd);
-        if (sheet.blNo && !cellValue(next.sheets, ACT, "D9")) next.sheets = setCell(next.sheets, ACT, "D9", { v: sheet.blNo });
-        next.sheets = syncInrSheet(next.sheets, next, inr);
-        return next;
-      });
+          containers,
+          party,
+          partyFromFile: Boolean(fileParty),
+          loadingNo,
+          series,
+          last: d?.last ?? null,
+          partyNextNo: d?.partyNextNo,
+          customer: matchedCust,
+          isNew: !id,
+          refs: priceRefsRef.current,
+          inr,
+        }),
+      );
       setTab(sheet1Tab);
       const red = items.filter(needsPrice).length;
       const missing = items.filter(notInStock).length;
@@ -678,7 +631,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
             : "No 总货值 figure in the file, so USD Amount is still worked out from the total.";
       const description = [usdNote, scanCheck(withTable.map((x) => x.r))].filter(Boolean).join(" ");
       toast.success(`${items.length} lines in ${containers.length} container${containers.length === 1 ? "" : "s"} read${fileCount > 1 ? ` from ${fileCount} files` : ""}${who ? ` for ${who}` : ""}.${red ? ` ${red} without a price (red).` : ""}${missing ? ` ${missing} not in the inventory (red).` : ""}`, { description });
-      leftOutNote([...failed, ...noTable, ...skipped.map((k) => ({ name: withTable[k].r.label, why: "the same as another file" }))]);
+      leftOutNote([...failed, ...noTable, ...skipped.map((k) => ({ name: withTable[k].r.label, why: "the same as another file" })), ...older.map((o) => ({ name: tables[o.index].r.label, why: `an older version of ${tables[o.by].r.label}` }))]);
       if (!party && !finalConsignee) toast.message("Type the party / consignee at the top to fill invoice details.");
       return true;
     } catch (e) {
@@ -780,7 +733,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
     const mark = words[0] || foundCust.name;
     let filled = false;
     commit((cur) => {
-      const upper = sheetConsigneeText(cur.sheets, cur.consignee);
+      const upper = consigneeOnSheets(cur.sheets, cur.consignee);
       if (upper) return cur.party ? cur : { ...cur, party: mark, customer_name: cur.customer_name || foundCust.name };
       filled = true;
       return {
@@ -788,7 +741,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
         party: cur.party || mark,
         customer_name: cur.customer_name || foundCust.name,
         consignee: text,
-        sheets: applyConsigneeToSheets(cur.sheets, text, true),
+        sheets: withConsigneeAddress(applyConsigneeToSheets(cur.sheets, text, true), { clientInfo: cur.client_info }),
       };
     });
     if (filled) toast.success(`Consignee filled from "${foundCust.name}".`);
@@ -960,8 +913,10 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
     toast.success("A new container block is at the end of Sheet1: type its date line and lines.");
   };
   const removeContainer = (i: number) => {
+    // Sheet1's column widths stay when the container keeping them goes.
+    const widths = doc.containers.find((c) => c.col_widths)?.col_widths;
     setContainers(
-      doc.containers.filter((_, k) => k !== i),
+      doc.containers.filter((_, k) => k !== i).map((c, k) => (k === 0 && widths ? { ...c, col_widths: widths } : c)),
       (d) => d.items.filter((it) => it.container !== i).map((it) => (it.container > i ? { ...it, container: it.container - 1 } : it)),
     );
     setToDelete(null);
@@ -990,7 +945,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
    * commission, tax, freight formula or totals ("just the charges").
    */
   const actNote = (a: string): CellNote | null => {
-    const m = a.match(/^[BE](\d+)$/);
+    const m = a.match(/^E(\d+)$/); // the amount only, not the name (2026-12-19)
     if (!m) return null;
     const r = Number(m[1]);
     if (r < 17) return null;
@@ -1014,12 +969,34 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       foot: change == null ? "Same as the previous loading" : `${change > 0 ? "+" : "−"}${Math.abs(change).toFixed(2)}%${pn !== n ? ` (for ${n} instead of ${pn} cont.)` : ""}`,
     };
   };
+  /**
+   * Sheet1's price selected (the user, 2026-12-18): a card with the list price uploaded, the final
+   * price in the cell and the difference between them in % and in RMB.
+   */
+  const sheet1Note = (a: string): CellNote | null => {
+    const bind = sheet1.binds.get(a);
+    if (bind?.k !== "item" || bind.f !== "price") return null;
+    const it = itemByKey.get(bind.key);
+    if (!it?.description.trim() || it.price == null) return null;
+    const list = it.list_price ?? null;
+    const rows = [
+      ...(list != null ? [{ label: "List price (uploaded)", value: `¥${fmtMoney(list)}` }] : []),
+      { label: it.price_from === "typed" ? "Final price (typed)" : "Final price", value: `¥${fmtMoney(it.price)}`, strong: true },
+    ];
+    if (list == null || !(list > 0)) return { title: englishText(it.description), rows, foot: "No list price uploaded" };
+    const diff = it.price - list;
+    const pct = (diff / list) * 100;
+    const sign = (x: number) => (x > 0 ? "+" : x < 0 ? "−" : "");
+    return { title: englishText(it.description), rows, foot: `Difference ${sign(diff)}¥${fmtMoney(Math.abs(diff))} · ${sign(pct)}${Math.abs(pct).toFixed(2)}%` };
+  };
   const sheet1Info = (a: string) => {
     const bind = sheet1.binds.get(a);
     if (bind?.k === "item") {
       const it = itemByKey.get(bind.key);
       if (!it) return null;
-      if (bind.f === "price" || bind.f === "description") {
+      // The price has its card beside the cell (sheet1Note), nothing up here.
+      if (bind.f === "price") return null;
+      if (bind.f === "description") {
         const from = priceFromText(it);
         const missing = bind.f === "description" && notInStock(it) ? "Not in the inventory" : "";
         return [missing, from, it.china_price != null ? `China ${fmtNumber(it.china_price, 0, 4)}` : ""].filter(Boolean).join(" · ") || null;
@@ -1081,18 +1058,62 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
   };
 
   // ---- save / download
+  /** The loading's id once saved (a new one gets it with its first save). */
+  const savedId = useRef(id);
+  // A new loading is saved once it has an item.
+  const canSave = Boolean(id) || doc.items.some((i) => !isBlankItem(i) && i.description.trim() !== "");
+  const adopt = (newId: string) => {
+    if (id) return;
+    setMadeId(newId);
+    keepPageAs(newId);
+  };
+  const autosave = useAutosave({
+    edits,
+    ready: canSave,
+    hold: busy != null || reloading || histFor !== histKey,
+    send: async () => {
+      const res = await saveLoading(savedId.current, plain);
+      if (res.ok) savedId.current = res.data.id;
+      return res;
+    },
+    onSaved: (res) => adopt(res.data.id),
+  });
   const save = async () => {
-    if (busy || reloading) return;
-    setBusy("save");
-    const res = await saveLoading(id, plain);
-    setBusy(null);
-    if (!res.ok) {
-      toast.error(res.error);
+    if (busy || reloading || !canSave) return;
+    const res = await autosave.run();
+    if (!res?.ok) {
+      toast.error(res ? res.error : "Could not save: no connection to the server.");
       return;
     }
-    toast.success(res.message);
-    // The loader stays up until the saved loading is back, so nothing typed meanwhile is lost.
-    startReload(() => (id ? router.refresh() : router.replace(`/loadings/${res.data.id}`)));
+    adopt(res.data.id);
+  };
+  /**
+   * Verified ticked (the user, 2026-12-25): the loading is saved as it is on the screen, then the next
+   * one still to check opens by itself (321, then 322 ...). Changed after that, the button is Verify
+   * again, so the click saves and never takes the tick off. Ticked off, it stays open.
+   */
+  const [verifiedEdits, setVerifiedEdits] = useState(0);
+  const isVerified = Boolean(verifiedAt) && edits === verifiedEdits;
+  const verify = async () => {
+    if (busy || reloading) return;
+    if (!canSave) return void toast.error("Add an item first: upload the China loading file or type one on Sheet1.");
+    setBusy("save");
+    const saved = await autosave.run();
+    if (!saved?.ok) {
+      setBusy(null);
+      toast.error(saved ? saved.error : "Could not save: no connection to the server.");
+      return;
+    }
+    adopt(saved.data.id);
+    const res = await setLoadingVerified(saved.data.id, !isVerified);
+    setBusy(null);
+    if (!res.ok) toast.error(res.error);
+    else {
+      const { next, left } = res.data;
+      setVerifiedEdits(edits);
+      toast.success(res.message, isVerified ? undefined : { description: next ? `${next.name} is next. ${left} left to verify.` : "Every loading is verified." });
+      if (next) return startReload(() => router.push(`/loadings/${next.id}`));
+    }
   };
   const saveRef = useRef(save);
   useEffect(() => {
@@ -1130,7 +1151,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
   const tabsBar = (status: ReactNode) => <ExcelTabs names={tabNames} active={activeTab} onSelect={setTab} onAdd={addSheet} onRename={renameTab} onDelete={deleteTab} right={status} />;
   // While data loads or saves, the whole screen waits (the live rate only spins its button).
   const loader: [string, string?] | null = reloading
-    ? ["Saving", "Bringing back the saved loading…"]
+    ? ["Loading", "Opening the loading…"]
     : busy === "save"
       ? ["Saving"]
       : busy === "party"
@@ -1247,18 +1268,20 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       .filter(Boolean);
     const fullText = [text.trim(), ...addrLines].filter(Boolean).join("\n");
     commit((d) => {
-      let sheets = setCell(d.sheets, ACT, "A8", { v: text });
-      if (picked) {
-        sheets = setCell(sheets, ACT, "A9", { v: addrLines[0] ?? "" });
-        sheets = setCell(sheets, ACT, "A10", { v: addrLines.slice(1).join(", ") });
-      }
-      sheets = applyConsigneeToSheets(sheets, sheetConsigneeText(sheets, fullText), !picked);
+      // The address: the customer list's, else the earlier loading's of this consignee, else the
+      // client's details on Sheet1. Another company's address never stays under the new name.
+      const knownLines = (known?.consignee ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const knownAddress = sameCompany(knownLines[0] ?? "", text) ? knownLines.slice(1) : [];
+      const same = sameCompany(text, String(cellValue(d.sheets, ACT, "A8") ?? ""));
+      const address = addrLines.length ? addrLines : knownAddress;
+      let sheets = same && !address.length ? setCell(d.sheets, ACT, "A8", { v: text }) : applyConsigneeToSheets(d.sheets, [text.trim(), ...address].join("\n"));
+      sheets = withConsigneeAddress(sheets, { clientInfo: d.client_info });
       return {
         ...d,
         // A consignee several parties ship to keeps this loading's party when it is one of them.
         party: known?.parties.some((x) => x.toUpperCase() === d.party.trim().toUpperCase()) ? d.party : known?.party || partyHint || (!d.party.trim() ? text.trim() : d.party),
         customer_name: picked?.name || known?.customerName || text.trim() || d.customer_name,
-        consignee: fullText || d.consignee,
+        consignee: consigneeOnSheets(sheets, fullText || d.consignee),
         sheets,
       };
     });
@@ -1294,11 +1317,6 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
       companies={companies}
       companyId={companyId}
       onCompany={setCompany}
-      increase={
-        !onSheet1 && tabNames[activeTab] === "INVOICE"
-          ? { auto: invoicePrices.average * 100, value: doc.increase_pct, onCommit: (v) => commit((d) => (d.increase_pct === v ? d : { ...d, increase_pct: v })) }
-          : undefined
-      }
     />
   );
   const invoiceSheet = onSheet1 ? null : (doc.sheets.sheets.find((sh) => sh.name === tabNames[activeTab]) ?? null);
@@ -1342,6 +1360,7 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
             {doc.party ? <span className="truncate text-base font-normal text-slate-500">· {doc.party}</span> : null}
           </h1>
         </div>
+        <SaveState status={autosave.status === "idle" && id ? "saved" : autosave.status} error={autosave.error} />
         <Button variant="outline" onClick={() => setChinaOpen(true)} loading={busy === "file"} data-shortcut="l" aria-keyshortcuts="L" title="Read the China team's loading file (Excel, .ods, CSV, PDF or a photo / screenshot): drop it in the window, choose it or paste a screenshot">
           <Upload /> China loading file
         </Button>
@@ -1353,8 +1372,16 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
         <Button variant="excel" onClick={download} loading={busy === "xlsx"} data-shortcut="e" aria-keyshortcuts="E" title="Performa, ACT INV, INVOICE, Packing List, C.O and Sheet1 in one file">
           <FileSpreadsheet /> Excel
         </Button>
-        <Button onClick={save} loading={busy === "save"} data-shortcut="s" aria-keyshortcuts="S" title="Save (Ctrl+S)">
-          <Save /> Save
+        {/* No Save button (the user, 2026-12-25): it saves by itself, and Verify is the final save. */}
+        <Button
+          variant={isVerified ? "outline" : "primary"}
+          onClick={verify}
+          loading={busy === "save"}
+          aria-pressed={isVerified}
+          title={isVerified ? "Saved and checked. Click to mark it not verified" : "Save it, mark it verified and open the next one to check"}
+          className={isVerified ? "border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100" : undefined}
+        >
+          <CircleCheck /> {isVerified ? "Verified" : "Verify"}
         </Button>
       </div>
 
@@ -1368,15 +1395,59 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
             value={(a) => value(invoiceSheet.name, a)}
             showFormula={(f) => resolveNames(f, virtual)}
             storeFormula={(f) => unresolveNames(f, virtual)}
-            onCells={(changes) =>
+            onCells={(changes0) =>
               commit((d) => {
+                // The INVOICE's UNIT PRICE typed on a line (2026-12-19): that line's price, on Sheet1 too;
+                // its Diff % follows. The cell itself is written again by the sync.
+                let changes = changes0;
+                let items = d.items;
+                let line_pct = d.line_pct;
+                if (invoiceSheet.name === "INVOICE") {
+                  const inv = d.sheets.sheets.find((sh) => sh.name === "INVOICE");
+                  const first = Math.min(...invoiceRows.keys());
+                  const priceCol = inv ? ["C", "D", "E", "F"].find((c) => [first - 1, first - 2].some((r) => /PRICE|RATE/i.test(String(inv.cells[`${c}${r}`]?.v ?? "")))) : undefined;
+                  const rest: typeof changes0 = {};
+                  for (const [a, cell] of Object.entries(changes0)) {
+                    const m = a.match(/^([A-Z]+)(\d+)$/);
+                    const s1 = m && m[1] === priceCol ? invoiceRows.get(Number(m[2])) : undefined;
+                    const line = s1 != null ? invoicePrices.byRow.get(s1) : undefined;
+                    const n = cell?.v != null && cell.v !== "" ? Number(String(cell.v).replace(/,/g, "")) : NaN;
+                    if (!line || !Number.isFinite(n) || n <= 0) {
+                      rest[a] = cell;
+                      continue;
+                    }
+                    items = items.map((it) => (itemKey(it.description, it.length) === line.key ? { ...it, list_price: it.list_price ?? it.price, price: Math.round(n * 1e4) / 1e4, price_from: "typed" as const } : it));
+                    if (line.key in line_pct) {
+                      line_pct = { ...line_pct };
+                      delete line_pct[line.key];
+                    }
+                  }
+                  changes = rest;
+                }
                 let sheets = d.sheets;
                 for (const [a, cell] of Object.entries(changes)) sheets = setCell(sheets, invoiceSheet.name, a, cell);
                 sheets = growTableSheet(sheets, invoiceSheet.name, changes);
-                return { ...d, sheets };
+                return { ...d, sheets, items, line_pct };
               })
             }
             onChange={(change) => commit((d) => ({ ...d, sheets: change(d.sheets) }))}
+            onWidths={(changed) =>
+              commit((d) => ({
+                ...d,
+                sheets: {
+                  ...d.sheets,
+                  sheets: d.sheets.sheets.map((sh) => {
+                    if (sh.name !== invoiceSheet.name) return sh;
+                    const widths = [...sh.widths];
+                    for (const [c, w] of Object.entries(changed)) {
+                      while (widths.length <= Number(c)) widths.push(9.1);
+                      widths[Number(c)] = w;
+                    }
+                    return { ...sh, widths };
+                  }),
+                },
+              }))
+            }
             locked={lockedArea(invoiceSheet.name)}
             onUndo={undo}
             onRedo={redo}
@@ -1405,8 +1476,16 @@ export function LoadingEditor({ id, initial, parties, companies = [] }: Props) {
             menu={sheet1Menu}
             mark={sheet1Mark}
             info={sheet1Info}
+            note={sheet1Note}
             refCols={sheet1RefCols}
             onMoveRefCol={moveRefCol}
+            onWidths={(changed) =>
+              commit((d) => {
+                const list = d.containers.length ? d.containers : [blankContainer(d.loading_date ?? "")];
+                const now = list.find((c) => c.col_widths)?.col_widths;
+                return { ...d, containers: list.map((c, i) => (i === 0 ? { ...c, col_widths: { ...now, ...changed } } : c)) };
+              })
+            }
             onUndo={undo}
             onRedo={redo}
             canUndo={history.past.length > 0}

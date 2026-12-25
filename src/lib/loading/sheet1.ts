@@ -22,18 +22,35 @@ type Entry = { item: LoadingItem; key: string };
 export type Sheet1Block = { container: LoadingContainer; entries: Entry[]; items: LoadingItem[]; dateRow: number; headRow: number; first: number; last: number; totalRow: number };
 export type Sheet1Layout = { blocks: Sheet1Block[]; grandRow: number };
 
+/**
+ * Rows the uploaded file has between its title and the first date line ("KUPARAMJI ORDER", FPP314):
+ * the first heading moves down by them, so every cell beside the title keeps its own row (they
+ * stood one row up and the first line of the client's details fell off: the user, 2026-12-25).
+ */
+function extraRows(first: LoadingContainer | undefined): number {
+  let n = 0;
+  // The heading is on row 6 without them: a cell at the side needs row 1 or lower, one over A:G row 2.
+  for (const x of first?.side ?? []) if (x.at === "head" && x.r < 0) n = Math.max(n, (x.c < 7 ? -4 : -5) - x.r);
+  return n;
+}
+
 const keyOf = (i: LoadingItem, index: number) => (i as LoadingItem & { key?: string }).key ?? String(index);
 
-export function sheet1Layout(doc: Pick<LoadingDoc, "containers" | "items" | "loading_date">): Sheet1Layout {
+export function sheet1Layout(doc: Pick<LoadingDoc, "containers" | "items" | "loading_date"> & Partial<Pick<LoadingDoc, "shipping_line" | "bl_no" | "container_type">>): Sheet1Layout {
   const containers = doc.containers.length ? doc.containers : [{ date: doc.loading_date ?? "", number: "", seal: "", label: "", actual_weight: null }];
   const all = doc.items.map((item, index) => ({ item, key: keyOf(item, index) }));
   const blocks: Sheet1Block[] = [];
-  let r = 2;
+  let r = 2 + extraRows(doc.containers[0]);
   containers.forEach((container, ci) => {
     const entries = all.filter(({ item }) => Math.min(Math.max(0, item.container), containers.length - 1) === ci);
     const headRow = r + 4;
     const first = headRow + 1;
-    const totalRow = first + entries.length + 1;
+    // No empty row before the total (the user, 2026-12-19), but one to type into in an empty container.
+    // The shipping line, B/L and container type stand under the first heading (a file without its own
+    // side cells): the first table is at least that tall, so its total row never lands on them.
+    const own = doc.containers.some((c) => c.side?.length);
+    const shipLines = own || ci > 0 ? 0 : [doc.shipping_line, doc.bl_no, doc.container_type].filter((t) => t?.trim()).length;
+    const totalRow = first + Math.max(entries.length, 1, shipLines);
     blocks.push({ container, entries, items: entries.map((e) => e.item), dateRow: r, headRow, first, last: totalRow - 1, totalRow });
     r = totalRow + 1;
   });
@@ -104,13 +121,14 @@ export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "load
 
   set("A1", { ...v(doc.title), s: ST.title }, { k: "title" });
   for (const c of COLS.slice(1, side ? 7 : 8)) set(`${c}1`, { s: ST.title });
+  for (let r = 2; r < blocks[0].dateRow; r++) for (const c of COLS.slice(0, 7)) set(`${c}${r}`, { s: ST.band });
   blocks.forEach((b, ci) => {
     const cont = b.container;
     merges.push(`A${b.dateRow}:${end}${b.dateRow + 1}`, `A${b.dateRow + 2}:${end}${b.dateRow + 3}`);
     set(`A${b.dateRow}`, { ...v([cont.date, cont.number, cont.label].filter(Boolean).join(" ")), s: ST.date }, { k: "date", ci });
     set(`A${b.dateRow + 2}`, { s: ST.band });
     HEADS.forEach((h, i) => set(`${COLS[i]}${b.headRow}`, { v: h, s: ST.head }));
-    const rows: (Entry | null)[] = [...b.entries, null];
+    const rows: (Entry | null)[] = [...b.entries, ...Array<null>(Math.max(0, b.totalRow - b.first - b.entries.length)).fill(null)];
     rows.forEach((e, k) => {
       const r = b.first + k;
       const it = e?.item;
@@ -144,12 +162,19 @@ export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "load
   let lastCol = side ? 11 : 7;
   if (own) {
     for (const b of blocks) {
+      // The file had an empty row before its total; Sheet1 has none now (2026-12-19): a cell placed
+      // from the heading at or under that row moves up one, as the total did.
+      const at = (base: number, dr: number, fromHead: boolean) => {
+        const r = base + dr;
+        return fromHead && b.entries.length > 0 && r >= b.totalRow ? r - 1 : r;
+      };
       for (const x of b.container.side ?? []) {
-        const base = x.at === "total" ? b.totalRow : b.headRow;
-        const r = base + x.r;
+        const fromHead = x.at !== "total";
+        const base = fromHead ? b.headRow : b.totalRow;
+        const r = at(base, x.r, fromHead);
         if (r < 1 || r > 500) continue;
         const a = addr(x.c, r);
-        const f = x.f?.replace(/\{\{(-?\d+):(\d+)\}\}/g, (_, dr: string, c: string) => addr(Number(c), base + Number(dr)));
+        const f = x.f?.replace(/\{\{(-?\d+):(\d+)\}\}/g, (_, dr: string, c: string) => addr(Number(c), at(base, Number(dr), fromHead)));
         set(a, { ...(f ? { f } : v(x.v)), ...(x.s ? { s: x.s } : {}) });
         binds.delete(a);
         if ((x.rs ?? 1) > 1 || (x.cs ?? 1) > 1) merges.push(`${a}:${addr(x.c + (x.cs ?? 1) - 1, r + (x.rs ?? 1) - 1)}`);
@@ -178,12 +203,17 @@ export function buildSheet1(doc: Pick<LoadingDoc, "containers" | "items" | "load
   }
 
   for (let r = 2; r <= grandRow; r++) heights[String(r)] = 15.6;
+  // The file's own title lines need the height of their letters.
+  for (let r = 2; r < blocks[0].dateRow; r++) heights[String(r)] = Math.max(15.6, Math.round((cells[`A${r}`]?.s?.size ?? 11) * 1.5));
   // The user's widths (FPP289); with the file's details the wide H / I / J / K / L columns as there,
   // or the uploaded file's own widths right of LENGTH.
   const widths = side ? [39.8, 11.8, 15.1, 9.4, 15.1, 14.8, 16.4, 54, 61, 36.25, 14.4, 12.25] : [39.8, 11.8, 15.1, 9.4, 15.1, 14.8, 16.4, 24];
   const fileWidths = own ? (doc.containers.find((c) => c.side_widths?.length)?.side_widths ?? []) : [];
   fileWidths.forEach((w, i) => (widths[7 + i] = w));
-  while (widths.length <= lastCol) widths.push(9.1);
+  // The columns the user made wider or narrower on the screen; the download has them too.
+  const typedWidths = Object.entries(doc.containers.find((c) => c.col_widths)?.col_widths ?? {});
+  while (widths.length <= Math.max(lastCol, ...typedWidths.map(([c]) => Number(c)))) widths.push(9.1);
+  for (const [c, w] of typedWidths) widths[Number(c)] = w;
   const sheet: WbSheet = { name: "Sheet1", widths, heights, merges, cells, rows: Math.max(grandRow + 4, lastRow + 2), cols: widths.length };
   return { sheet, binds, layout, names: { AMOUNT: `F${grandRow}`, QTY: `D${grandRow}`, KG: `E${grandRow}` } };
 }

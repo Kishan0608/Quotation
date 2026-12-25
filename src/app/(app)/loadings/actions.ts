@@ -8,7 +8,7 @@ import { authorize, type ActionResult } from "@/lib/auth/dal";
 import type { CustomerPick } from "@/lib/customers/schema";
 import { applyCustomerSearch } from "@/lib/data/customers";
 import { dbErrorMessage } from "@/lib/data/errors";
-import { existingLoadingRefs, lastPartyLoading, listParties, nextLoadingNo, partyLines, partyShipmentStats } from "@/lib/data/loadings";
+import { existingLoadingRefs, lastPartyLoading, listParties, nextLoadingNo, nextNotVerified, noVerifiedColumn, partyLines, partyShipmentStats } from "@/lib/data/loadings";
 import { billedAtChinaPrice, guessParty, titleCode, titleMarkWords } from "@/lib/loading/defaults";
 import { loadingCode } from "@/lib/loading/code";
 import { syncFromSheets } from "@/lib/loading/invoice-sheets";
@@ -40,6 +40,21 @@ export async function saveLoading(id: unknown, input: unknown): Promise<ActionRe
   if (!data) return { ok: false, error: "The loading was not found." };
   done(data.id);
   return { ok: true, data: { id: data.id, loadingNo: data.loading_no }, message: `${loadingCode(data)} saved.` };
+}
+
+/** Ticks a loading Verified (or takes the tick off); the answer names the next loading still to check. */
+export async function setLoadingVerified(id: unknown, on: unknown): Promise<ActionResult<{ next: { id: string; name: string } | null; left: number }>> {
+  const auth = await authorize();
+  if (!auth.ok) return auth;
+  const parsed = uuidSchema.safeParse(id);
+  if (!parsed.success || typeof on !== "boolean") return { ok: false, error: "Invalid loading." };
+  const { data, error } = await auth.supabase.from("loadings").update({ verified_at: on ? new Date().toISOString() : null }).eq("id", parsed.data).select("loading_no, series").maybeSingle();
+  if (noVerifiedColumn(error)) return { ok: false, error: "Verified is not set up in the database yet (migration 20261225000001_loading_verified.sql)." };
+  if (error) return { ok: false, error: dbErrorMessage(error) };
+  if (!data) return { ok: false, error: "The loading was not found." };
+  const { next, left } = on ? await nextNotVerified(auth.supabase, Number(data.loading_no)) : { next: null, left: 0 };
+  done(parsed.data);
+  return { ok: true, data: { next: next ? { id: next.id, name: loadingCode(next) } : null, left }, message: `${loadingCode(data)} is ${on ? "verified" : "marked not verified"}.` };
 }
 
 /** Old/new loadings in batches: any loading with the same (series, loading_no) or source_file is skipped (no duplicates). */
@@ -77,7 +92,11 @@ async function insertOldLoadings(supabase: Db, rows: unknown): Promise<ActionRes
     const t = syncFromSheets(r as LoadingDoc);
     return { ...r, sheets: r.sheets ?? null, items_total: Math.round(t.itemsTotal * 100) / 100, grand_total: Math.round(t.grandTotal * 100) / 100 };
   });
-  const { data, error } = await supabase.from("loadings").upsert(records, { onConflict: "series,loading_no", ignoreDuplicates: true }).select("id");
+  // Previous loadings are done and checked: they come in verified.
+  const upsert = (rows: ((typeof records)[number] & { verified_at?: string })[]) => supabase.from("loadings").upsert(rows, { onConflict: "series,loading_no", ignoreDuplicates: true }).select("id");
+  const now = new Date().toISOString();
+  let { data, error } = await upsert(records.map((r) => ({ ...r, verified_at: now })));
+  if (noVerifiedColumn(error)) ({ data, error } = await upsert(records));
   if (error) return { ok: false, error: dbErrorMessage(error, "Could not import the loadings.") };
   const inserted = data?.length ?? 0;
   if (inserted) done();

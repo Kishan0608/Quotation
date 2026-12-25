@@ -109,7 +109,17 @@ export function AppShell({ user, companyName, children }: { user: ShellUser; com
       if (!(e.target instanceof Element && e.target.closest("[data-nav-popup]"))) close();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      // ↑ ↓ go over its pages, Enter opens the one chosen.
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const links = [...document.querySelectorAll<HTMLElement>('[data-nav-popup] [role="menuitem"]')];
+        if (!links.length) return;
+        e.preventDefault();
+        const at = links.indexOf(document.activeElement as HTMLElement);
+        const dir = e.key === "ArrowDown" ? 1 : -1;
+        links[at < 0 ? (dir > 0 ? 0 : links.length - 1) : (at + dir + links.length) % links.length].focus();
+        return;
+      }
+      if (e.key !== "Escape" && e.key !== "ArrowLeft") return;
       e.preventDefault();
       close();
       document.querySelector<HTMLElement>(`[data-nav-popup-for="${CSS.escape(flyout.group)}"]`)?.focus();
@@ -142,13 +152,19 @@ export function AppShell({ user, companyName, children }: { user: ShellUser; com
         aria-current={current ? "page" : undefined}
         aria-keyshortcuts={shortcutKey(item.label)}
         role={inPopup ? "menuitem" : undefined}
-        onClick={inPopup ? () => setFlyout(null) : undefined}
+        onClick={(e) => {
+          if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+          if (inPopup) setFlyout(null);
+          setOpen(false);
+          keys.pick(item.href);
+        }}
         aria-label={slim ? item.label : undefined}
         title={slim ? item.label : undefined}
         className={cn(
           "group relative flex items-center gap-3 overflow-hidden rounded-lg px-[15px] py-2 text-sm font-medium whitespace-nowrap transition-colors",
           active ? "bg-white/10 text-white" : "text-brand-100/70 hover:bg-white/5 hover:text-white",
           pointed && "bg-white/15 text-white ring-1 ring-brand-300/60 ring-inset",
+          inPopup && "focus:bg-white/15 focus:text-white focus:ring-1 focus:ring-brand-300/60 focus:outline-none focus:ring-inset",
         )}
       >
         {active ? <span className="absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full bg-brand-400" /> : null}

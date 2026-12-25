@@ -10,6 +10,7 @@ import { RingSpinner } from "@/components/ui/spinner";
 import { useInventoryChanges } from "./use-inventory-changes";
 import { cn } from "@/lib/cn";
 import { fmtMoney, fmtQty, parseNumber, round2, todayISO } from "@/lib/format";
+import type { ReadCheck } from "@/lib/import/ai-reader";
 import type { ImportRow } from "@/lib/import/match";
 import { norm } from "@/lib/inventory/merge";
 import type { PickerItem } from "@/lib/inventory/types";
@@ -33,7 +34,8 @@ export type ImportedLine = {
   check?: string;
 };
 
-type Result = { ocr: boolean; ai: boolean; rows: ImportRow[]; text: string; note: string | null };
+/** `checks`: what each file's reading came to (its quantities add up to its own total, or what to look at). */
+type Result = { ocr: boolean; ai: boolean; rows: ImportRow[]; text: string; note: string | null; checks: ReadCheck[] };
 
 /** What the user decided for one line; the fields are kept as typed. */
 type RowState = {
@@ -66,6 +68,7 @@ const itemLabel = (i: PickerItem) => [i.description, i.note ? `(${i.note})` : ""
 const aiWhy = (row: ImportRow) => (row.why ? ` ${row.why}` : "");
 
 function itemProblem(row: ImportRow, item: PickerItem): string | null {
+  if (row.issues.includes("read")) return row.why ?? "Two readings of the file differ on this line: check it.";
   const top = row.matches[0]?.score ?? 0;
   if (row.issues.includes("similar")) {
     const tied = row.matches.filter((m) => m.score >= top - 0.01).map((m) => m.item);
@@ -75,6 +78,18 @@ function itemProblem(row: ImportRow, item: PickerItem): string | null {
   if (row.issues.includes("size")) return `Size differs: the file says “${row.text}”, the inventory has “${item.description}”.${aiWhy(row)}`;
   if (row.issues.includes("fuzzy")) return `Name differs: the file says “${row.text}”, the inventory has “${itemLabel(item)}”.${aiWhy(row)}`;
   return null;
+}
+
+/**
+ * A line without a quantity comes in as 1 piece (the user, 2026-10-30). In a file that gives them on its
+ * other lines it is red too: the 1 is the panel's, not the customer's.
+ */
+function withoutQty(rows: ImportRow[]): { rows: ImportRow[]; check?: ReadCheck } {
+  if (!rows.length || rows.every((r) => r.qty != null)) return { rows };
+  if (rows.every((r) => r.qty == null && !r.qtyWhy)) return { rows, check: { ok: false, text: "No quantities were found in the file: every line has 1 piece." } };
+  return {
+    rows: rows.map((r) => (r.qty == null && !r.qtyWhy ? { ...r, issues: [...r.issues, "qty-unclear"], qtyWhy: "No quantity was found on this line: 1 was put. Check it." } : r)),
+  };
 }
 
 type Props = {
@@ -192,7 +207,7 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
     const started = Date.now();
     setNow(started);
     setBusySince(started);
-    const read: Result = { ocr: false, ai: false, rows: [], text: "", note: null };
+    const read: Result = { ocr: false, ai: false, rows: [], text: "", note: null, checks: [] };
     const failed: string[] = [];
     try {
       for (const [i, f] of ok.entries()) {
@@ -201,11 +216,13 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
           const form = new FormData();
           form.append("file", f);
           const res = await fetch("/api/import/items", { method: "POST", body: form });
-          const json = (await res.json().catch(() => ({}))) as Partial<Result> & { error?: string };
+          const json = (await res.json().catch(() => ({}))) as Partial<Omit<Result, "checks">> & { check?: ReadCheck | null; error?: string };
           if (!res.ok || !json.rows) throw new Error(json.error ?? "Could not read this file.");
           read.ocr ||= Boolean(json.ocr);
           read.ai ||= Boolean(json.ai);
-          read.rows.push(...json.rows);
+          const got = withoutQty(json.rows);
+          read.rows.push(...got.rows);
+          read.checks.push(...[json.check, got.check].flatMap((c) => (c ? [{ ...c, text: ok.length > 1 ? `${f.name}: ${c.text}` : c.text }] : [])));
           read.text += `${ok.length > 1 ? `--- ${f.name} ---\n` : ""}${json.text ?? ""}\n`;
           if (json.note) read.note = [read.note, ok.length > 1 ? `${f.name}: ${json.note}` : json.note].filter(Boolean).join(" ");
         } catch (e) {
@@ -331,7 +348,7 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
           : `Not in your inventory.${aiWhy(row)} Enter its price, or pick an item (similar: ${itemLabel(closest)}).`;
       const problems = [
         item ? (s.itemOk ? null : itemProblem(row, item)) : price == null ? notFound : null,
-        qty ? (s.qtyOk ? null : row.issues.includes("qty-unclear") ? "The quantity was hard to read: check it." : null) : "Enter the quantity.",
+        qty ? (s.qtyOk ? null : row.issues.includes("qty-unclear") ? (row.qtyWhy ?? "The quantity was hard to read: check it.") : null) : "Enter the quantity.",
       ].filter((p): p is string => Boolean(p));
       const total = round2((qty ?? 0) * (price ?? 0));
       return { row, s, i, item, problems, red: s.include && problems.length > 0, total, qty: qty ?? 0 };
@@ -539,7 +556,18 @@ export function ImportDialog({ open, onClose, onAdd, priceOf }: Props) {
               {counts!.skipped ? <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600">{counts!.skipped} skipped</span> : null}
             </div>
           </div>
-          {result.note ? <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">{result.note}</p> : null}
+          {result.checks
+            .filter((c) => c.ok)
+            .map((c) => (
+              <p key={c.text} className="flex items-center gap-1.5 text-xs font-medium text-excel-800">
+                <CheckCircle2 className="size-3.5 shrink-0" /> {c.text}
+              </p>
+            ))}
+          {[...result.checks.filter((c) => !c.ok).map((c) => c.text), ...(result.note ? [result.note] : [])].map((t) => (
+            <p key={t} className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+              {t}
+            </p>
+          ))}
 
           {view!.length ? (
             <div className="scroll-thin overflow-x-auto rounded-lg border border-slate-200">

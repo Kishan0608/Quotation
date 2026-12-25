@@ -179,8 +179,25 @@ describe("formats, borders, merging, copy and paste", () => {
   });
 });
 
+describe("the download as the panel shows it (2026-12-25)", () => {
+  it("a merged line keeps its font, size and centring when its other cells have a border", async () => {
+    const { buildLoadingWorkbook } = await import("./export-excel");
+    const ExcelJS = (await import("exceljs")).default;
+    const doc = newLoading({ loadingNo: 300, date: "2026-12-05", rate: 7 });
+    const s = sheet("C.O", { A5: { v: "E.&.O.E", s: { font: "Arial", size: 7, b: true, h: "center" } }, B5: { s: { font: "Calibri", size: 11, bt: "thin" } } }, { merges: ["A5:C5"] });
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(await buildLoadingWorkbook(doc, { sheets: [s] }));
+    const c = book.getWorksheet("C.O")!.getCell("A5");
+    assert.deepEqual([c.font.name, c.font.size, c.font.bold, c.alignment.horizontal], ["Arial", 7, true, "center"]);
+  });
+  it("an INR price shows its ₹, as Excel does", async () => {
+    const { display } = await import("./workbook");
+    assert.equal(display(1234.5, '"₹"#,##0.00'), "₹1,234.50");
+  });
+});
+
 describe("compact invoice sheets, auto row growth, and trailing blank line on Sheet1", () => {
-  it("Sheet1 always keeps one trailing blank item row above the container total", async () => {
+  it("Sheet1 has no empty row above the container total (2026-12-19); an empty container keeps one to type into", async () => {
     const { buildSheet1 } = await import("./sheet1");
     const s = buildSheet1({
       title: "TEST",
@@ -189,10 +206,12 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
       items: [{ description: "610X6.35MM", weight_kg: 100, price: 450, qty: 500, length: "COMMERCIAL", actual_weight: "5.7-6.0MM", container: 0 }],
     });
     assert.equal(s.layout.blocks[0].first, 7);
-    assert.equal(s.layout.blocks[0].last, 8);
-    assert.equal(s.layout.blocks[0].totalRow, 9);
-    assert.equal(s.binds.get("A8")?.k, "blank");
-    assert.equal(s.sheet.cells.D9.f, "=SUM(D7:D8)");
+    assert.equal(s.layout.blocks[0].last, 7);
+    assert.equal(s.layout.blocks[0].totalRow, 8);
+    assert.equal(s.binds.get("A8"), undefined, "no empty line");
+    assert.equal(s.sheet.cells.D8.f, "=SUM(D7:D7)");
+    const empty = buildSheet1({ title: "T", loading_date: "2026-12-05", containers: [{ date: "2026-12-05", number: "", seal: "", label: "", actual_weight: null }], items: [] });
+    assert.equal(empty.binds.get("A7")?.k, "blank", "an empty container: one line to type into");
   });
 
   it("Performa, INVOICE, Packing List, and ACT INV start with 7-line spacing and add a blank line below when the last line is edited", async () => {
@@ -200,9 +219,12 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
     const doc = { ...newLoading({ loadingNo: 300, date: "2026-12-05", rate: 7.1 }), usd_rate: 7.1, containers: [{ ...blankContainer(), number: "ABCD1234567" }] };
     let wb = buildInvoiceSheets(doc);
     assert.equal(tableTotalRow(get(wb, "Performa")), 22);
-    assert.equal(tableTotalRow(get(wb, "INVOICE")), 22);
-    assert.equal(tableTotalRow(get(wb, "Packing List")), 22);
-    assert.equal(tableTotalRow(get(wb, "ACT INV")), 30);
+    // The INVOICE and Packing List have an empty line over their heading (2026-12-19): one row lower.
+    assert.equal(tableTotalRow(get(wb, "INVOICE")), 23);
+    // The Packing List has no sums row (2026-12-19: Quantity and Weight under it give the totals).
+    assert.equal(Object.values(get(wb, "Packing List").cells).some((c) => /^=\s*SUM\(/i.test(c.f ?? "")), false);
+    // ACT INV: at most 5 empty lines over the total (2026-12-25).
+    assert.equal(tableTotalRow(get(wb, "ACT INV")), 28);
 
     // Edit Performa row 21 (the 7th line right above Total) -> E21 calculates, blank row 22 inserted, Total moves 22 -> 23.
     const perf = get(wb, "Performa");
@@ -210,8 +232,8 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
     perf.cells.D21 = { ...perf.cells.D21, v: 10 };
     wb = growTableSheet(wb, "Performa", { C21: perf.cells.C21, D21: perf.cells.D21 });
     assert.equal(tableTotalRow(get(wb, "Performa")), 23);
-    assert.equal(get(wb, "Performa").cells.E23.f, "=SUM(E15:E22)");
-    assert.equal(evaluate(wb)("Performa", "E23"), 5000);
+    assert.match(get(wb, "Performa").cells.E23.f ?? "", /,SUM\(E15:E22\)\)$/);
+    assert.equal(evaluate(wb, [(await import("./sheet1")).sheet1Virtual(doc)])("Performa", "E23"), 5000);
     assert.equal(get(wb, "Performa").cells.A26?.v, "Quantity:");
   });
 
@@ -226,9 +248,10 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
     const { sheet1Virtual } = await import("./sheet1");
     const wb = syncSheetLines(buildInvoiceSheets(doc), doc);
     const ev = evaluate(wb, [sheet1Virtual(doc)]);
-    for (const name of ["Packing List", "INVOICE"]) assert.equal(ev(name, "B15"), "610X6.35MM", name);
+    // An empty line over the heading (2026-12-19): the heading on 15, the first line on 16.
+    for (const name of ["Packing List", "INVOICE"]) assert.equal(ev(name, "B16"), "610X6.35MM", name);
     // One container: no container heading on the Packing List; the line's kg and pieces from Sheet1.
-    assert.deepEqual([ev("Packing List", "C15"), ev("Packing List", "D15")], [50000, 500]);
+    assert.deepEqual([ev("Packing List", "C16"), ev("Packing List", "D16")], [50000, 500]);
   });
 
   // As on all 190 saved loadings: the Performa's table 15-38 empty, "Total Value in USD:" on row 39 (2026-12-10).
@@ -262,6 +285,37 @@ describe("compact invoice sheets, auto row growth, and trailing blank line on Sh
       assert.equal(p.cells.B27.f, '=TEXT(ROUND(E22,0),"0")&" ONLY."');
       assert.equal(p.cells.B39, undefined);
     }
+  });
+
+  it("the Performa's Total Value in USD is ACT INV's USD amount while its table is empty, else its own lines' sum", async () => {
+    const { syncSheetLines, withRate, growTableSheet, tableTotalRow, withGoodsValue } = await import("./invoice-sheets");
+    const { sheet1Virtual } = await import("./sheet1");
+    const doc = {
+      ...newLoading({ loadingNo: 290, date: "2026-12-05", rate: 7 }),
+      usd_rate: 7,
+      containers: [{ ...blankContainer(), number: "SITU2756967" }],
+      items: [{ description: "610X6.35MM", weight_kg: 100, price: 450, qty: 500, length: "COMMERCIAL", actual_weight: "", container: 0 }],
+    };
+    const total = (wb: Workbook) => evaluate(wb, [sheet1Virtual(doc)])("Performa", `E${tableTotalRow(get(wb, "Performa"))}`);
+    const words = (wb: Workbook) => {
+      const p = get(wb, "Performa");
+      const row = Object.keys(p.cells).find((a) => /^A\d+$/.test(a) && /^USD Amount/i.test(String(p.cells[a].v ?? "")))!.slice(1);
+      return parseInt(String(evaluate(wb, [sheet1Virtual(doc)])("Performa", `B${row}`)), 10);
+    };
+    let wb = syncSheetLines(withRate(buildInvoiceSheets(doc), 7), doc);
+    assert.ok((total(wb) as number) > 225000 / 7);
+    assert.equal(total(wb), words(wb));
+    // Synced again the same; another rate and the China file's goods value are followed.
+    assert.deepEqual(syncSheetLines(wb, doc), wb);
+    assert.ok((total(withRate(wb, 6.5)) as number) > (total(wb) as number));
+    assert.equal(total(withGoodsValue(wb, 45646)), 45646);
+    assert.equal(total(syncSheetLines(withGoodsValue(buildInvoiceSheets(doc), 45646), doc)), 45646);
+    // Lines typed on the Performa: their own sum, also when the table grows.
+    const p = get(wb, "Performa");
+    const last = tableTotalRow(p)! - 1;
+    const typed: WbSheet["cells"] = { [`B${last}`]: { v: "MY LINE" }, [`C${last}`]: { v: 10 }, [`D${last}`]: { v: 5 } };
+    wb = growTableSheet({ sheets: wb.sheets.map((s) => (s.name === "Performa" ? { ...p, cells: { ...p.cells, ...typed } } : s)) }, "Performa", typed);
+    assert.equal(total(wb), 50);
   });
 
   it("a Performa line typed on row 30 stays: the table keeps every row down to it", async () => {
@@ -388,10 +442,10 @@ describe("the Packing List's lines: per container, each item once (2026-12-18; n
     assert.equal(get(wb, "Packing List").cells[`B${rows[0]}`].s?.b, true, "the container heading in bold");
     assert.deepEqual([...texts.slice(1, 3)].sort(), ["219X5.75MM", "325X5.75MM"]);
     assert.deepEqual([...texts.slice(4, 6)].sort(), ["140X5MM", "325X5.75MM"]);
-    const sums = Number(rows.at(-1)) + 2;
-    assert.equal(ev("Packing List", `D${sums}`), 770);
+    // No sums row any more (2026-12-19): the total pieces are the Quantity line's.
+    assert.equal(Object.values(get(wb, "Packing List").cells).some((c) => /^=\s*SUM\(/i.test(c.f ?? "")), false);
     assert.equal(ev("Packing List", `B${rowOfA(wb, /^Packing/)}`), "IN BULK");
-    assert.equal(ev("Packing List", `B${rowOfA(wb, /^Quantity/)}`), "770PCS ONLY.", "this loading's pieces, not the last shipment's");
+    assert.equal(ev("Packing List", `B${rowOfA(wb, /^Quantity/)}`), "770 PCS", "this loading's pieces, not the last shipment's");
   });
 
   it("lines the panel wrote before (from Sheet1) are written again, not doubled", async () => {
@@ -410,7 +464,7 @@ describe("the Packing List's lines: per container, each item once (2026-12-18; n
     assert.equal(shownLines(syncPackingList(wb, doc)).length, 6);
     const { sheet1Layout } = await import("./sheet1");
     const pl = get(wb, "Packing List");
-    assert.equal(pl.cells[`B${rowOfA(wb, /^Quantity/)}`].f, '=TEXT(Sheet1!D' + sheet1Layout(doc).grandRow + ',"0")&"PCS ONLY."', "the pieces from Sheet1's grand total, not the old lines");
+    assert.equal(pl.cells[`B${rowOfA(wb, /^Quantity/)}`].f, '=TEXT(Sheet1!D' + sheet1Layout(doc).grandRow + ',"0")&" PCS"', "the pieces from Sheet1's grand total, not the old lines");
   });
 
   it("a saved loading as it opens: the panel's old lines go, the quantity its file says stays (FPP290: 34064PCS)", async () => {
@@ -423,10 +477,12 @@ describe("the Packing List's lines: per container, each item once (2026-12-18; n
   it("lines typed on the Packing List itself stay; a quantity in words stays", async () => {
     const { syncPackingList } = await import("./invoice-sheets");
     const pl = get(syncPackingList(balaji({ B16: { v: "MY OWN LINE" }, C16: { v: 500 }, B44: { v: "AS ABOVE" } }), doc), "Packing List");
-    assert.deepEqual([pl.cells.B16.v, pl.cells.C16.v, pl.cells.B29.v], ["MY OWN LINE", 500, "AS ABOVE"]);
-    // Typed lines down to row 30: they all stay, with one blank row under them before the sums.
+    const qRow = Object.keys(pl.cells).find((a) => /^A\d+$/.test(a) && pl.cells[a].v === "Quantity:")!.slice(1);
+    assert.deepEqual([pl.cells.B16.v, pl.cells.C16.v, pl.cells[`B${qRow}`].v], ["MY OWN LINE", 500, "AS ABOVE"]);
+    // Typed lines down to row 30: they all stay.
     const many = get(syncPackingList(balaji({ B16: { v: "FIRST" }, B30: { v: "LAST" } }), doc), "Packing List");
-    assert.deepEqual([many.cells.B16.v, many.cells.B30.v, many.cells.D32.f], ["FIRST", "LAST", "=SUM(D16:D31)"]);
+    const texts = Object.keys(many.cells).filter((a) => /^B\d+$/.test(a)).map((a) => many.cells[a].v);
+    assert.ok(texts.includes("FIRST") && texts.includes("LAST"));
   });
 });
 
@@ -442,9 +498,9 @@ describe("the charges go by the containers (2026-12-18: inland, loading, CO, ins
   const conts = (n: number) => ({ ...newLoading({ loadingNo: 296, date: "2026-12-07", rate: 7.1 }), usd_rate: 7.1, containers: Array.from({ length: n }, () => blankContainer()) });
   const e = (wb: Workbook, a: string) => get(wb, "ACT INV").cells[a];
 
-  it("2 containers last time, 1 now: inland, loading and CO halve, the freight counts 1", () => {
+  it("2 containers last time, 1 now: inland and loading halve, CO stays fixed, the freight counts 1", () => {
     const wb = nextInvoiceSheets(last({ B20: { v: "FREIGHT USD 3900" }, E20: { f: "=3900*2*6.8" }, ...charges }), conts(1));
-    assert.deepEqual([e(wb, "E21").v, e(wb, "E22").v, e(wb, "E23").v, e(wb, "E20").f], [4500, 900, 200, "=3900*1*7.1"]);
+    assert.deepEqual([e(wb, "E21").v, e(wb, "E22").v, e(wb, "E23").v, e(wb, "E20").f], [4500, 900, 400, "=3900*1*7.1"]);
     const two = withContainers(wb, { containers: [blankContainer(), blankContainer()], container_type: "20FT" });
     assert.deepEqual([e(two, "E21").v, e(two, "E22").v, e(two, "E20").f], [9000, 1800, "=3900*2*7.1"], "a container added: back to 2 containers' charges");
     const three = nextInvoiceSheets(last({ B20: { v: "FREIGHT USD 3900" }, E20: { f: "=3900*2*6.8" }, ...charges }), conts(3));
@@ -478,8 +534,8 @@ describe("the charges go by the containers (2026-12-18: inland, loading, CO, ins
 
   it("which charges go by the containers", async () => {
     const { perContainerCharge } = await import("./invoice-sheets");
-    for (const l of ["INLAND CHARGES", "LOADING CHARGES & CO.", "CO CHARGES'", "INSURANCE CHARGES", "EXPORT CHARGES", "ADD: FRT & OTHER", "GYPSUM BOARD"]) assert.equal(perContainerCharge(l), true, l);
-    for (const l of ["CMSN", "ADD: CMSN 2%", "TAX 13%", "", "LESS: ADVANCE", "DISCOUNT", "AMOUNT PAID"]) assert.equal(perContainerCharge(l), false, l);
+    for (const l of ["INLAND CHARGES", "LOADING CHARGES & CO.", "INSURANCE CHARGES", "EXPORT CHARGES", "ADD: FRT & OTHER", "GYPSUM BOARD"]) assert.equal(perContainerCharge(l), true, l);
+    for (const l of ["CO CHARGES'", "CO CHARGES", "CMSN", "ADD: CMSN 2%", "TAX 13%", "", "LESS: ADVANCE", "DISCOUNT", "AMOUNT PAID"]) assert.equal(perContainerCharge(l), false, l);
   });
 
   it("the lines the containers change (and the ACT INV card shows): not a freight formula, not commission or tax", async () => {
@@ -684,12 +740,13 @@ describe("ACT INV's RMB total has no $ (2026-12-08)", () => {
   });
 
   it("RMB: the number without the $ (the Accounting look and the double underline stay); the saved loading as it opens", async () => {
-    const { withoutDollarOnRmb, withoutPanelLines } = await import("./invoice-sheets");
+    const { totalRowOf, withoutDollarOnRmb, withoutPanelLines } = await import("./invoice-sheets");
     const { display } = await import("./workbook");
     for (const wb of [withoutDollarOnRmb(act("Total CNF Value in RMB:")), withoutPanelLines(act("Total CNF Value in RMB:"))]) {
-      const e40 = get(wb, "ACT INV").cells.E40;
+      const at = `E${totalRowOf(get(wb, "ACT INV"))}`; // 40, moved up when the empty lines go (2026-12-25)
+      const e40 = get(wb, "ACT INV").cells[at];
       assert.deepEqual(e40.s, { b: true, fmt: '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)', bb: "double" });
-      assert.equal(display(evaluate(wb)("ACT INV", "E40"), e40.s?.fmt), "309,884.81");
+      assert.equal(display(evaluate(wb)("ACT INV", at), e40.s?.fmt), "309,884.81");
     }
   });
 
@@ -777,7 +834,8 @@ describe("one USD → RMB rate, typed once, everywhere it is used", () => {
     const after = syncSheetLines(withRate(before, 6.66), { ...doc, usd_rate: 6.66 });
     const act = get(after, "ACT INV").cells;
     assert.deepEqual([act.E19.f, act.E20.f, act.E21.f], ["=3900*2*6.66", "=4600*6.66*2", "=2600*6.66"]);
-    assert.equal(act.B47.f, `=TEXT(ROUND(E40/6.66,0),"0")&" ONLY."`);
+    // The total went from row 40 to 27: 5 empty lines after the last charge (2026-12-25).
+    assert.equal(act.B34.f, `=TEXT(ROUND(E27/6.66,0),"0")&" ONLY."`);
     assert.equal(rateOf(after), 6.66);
     // The INVOICE's unit price is the line's final RMB price (no quotation or previous loading: its list price, 86), whatever the rate.
     assert.equal(evaluate(after, [sheet1Virtual(doc)])("INVOICE", "D15"), 86);

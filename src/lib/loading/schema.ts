@@ -19,6 +19,7 @@ export const loadingItemSchema = z.object({
   amount: num.optional(),
   total_kg: num.optional(),
   china_price: num.optional(),
+  list_price: num.optional(),
   code: text(40).optional(),
   price_from: z.enum(["last", "quotation", "file", "typed", "none", "china", "china_file"]).optional(),
   price_ref: text(60).optional(),
@@ -92,6 +93,7 @@ export const loadingContainerSchema = z.object({
   actual_weight: num,
   side: z.array(sideCellSchema).max(400).optional(),
   side_widths: z.array(z.number().min(0).max(255)).max(60).optional(),
+  col_widths: z.record(z.string().regex(/^[1-5]?\d$/), z.number().min(0).max(255)).optional(),
 });
 
 /** The invoice sheets typed on the screen (Performa, ACT INV, INVOICE, Packing List, C.O). */

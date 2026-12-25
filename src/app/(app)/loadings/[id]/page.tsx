@@ -27,9 +27,11 @@ export default async function LoadingPage({ params }: PageProps<"/loadings/[id]"
   if (!loading) notFound();
   return (
     <LoadingEditor
-      key={loading.updatedAt}
+      // One editor per loading: a save (also the automatic one) leaves it as it is on the screen.
+      key={loading.id}
       id={loading.id}
       initial={loading.doc}
+      verifiedAt={loading.verifiedAt}
       parties={parties.map(({ party: p, title, customer_name, consignee }) => ({ party: p, title, customer_name, consignee }))}
       companies={companies.map(({ id: cid, name, address }) => ({ id: cid, name, address }))}
     />

@@ -3,6 +3,7 @@ import { PIPE_CHART } from "@/lib/pipe/chart-data";
 import { SCHEDULES } from "@/lib/pipe/schedules";
 import { parseNpsValue } from "@/lib/pipe/sizes";
 import type { ImportCandidate } from "./parse-lines";
+import { barredWords, goodsOf, materialOf, oddWords, plainSizes, tradeLine } from "./trade-words";
 
 export type ImportMatch = { item: PickerItem; score: number };
 
@@ -12,11 +13,15 @@ export type ImportIssue =
   | "similar" // several inventory items fit equally well (e.g. other lengths)
   | "size" // the numbers (size / thickness / length) differ from the inventory item
   | "fuzzy" // the name is only similar
+  | "read" // two readings of the file differ on it (`why` says how)
   | "qty-missing" // no quantity found
   | "qty-unclear"; // the photo was hard to read at the quantity
 
 export type ImportRow = {
+  /** The item as the file writes it. */
   text: string;
+  /** The same in the inventory's words ("MS ELBOW 2" SCH 40" -> 2"XSCH40), when they differ. */
+  read?: string;
   qty: number | null;
   /** Best inventory matches, best first (at most 6). */
   matches: ImportMatch[];
@@ -29,6 +34,8 @@ export type ImportRow = {
   note?: string;
   /** Why the line is red: the AI reader's reason, or what the rules found (a seamless line, a plain item). */
   why?: string;
+  /** Why its quantity must be looked at ("The file gives this in KGS, not pieces."). */
+  qtyWhy?: string;
 };
 
 /** Seamless or not, as a name or heading says it outright. */
@@ -67,7 +74,7 @@ const isLength = (s: string) => /^(\d+(\.\d+)?\s*(MM|M|MTR|MTRS|METERS?)|STANDAR
  * the heading gave for all its lines: a schedule ("Sch40" -> SCH40) or a class ("B class"); and
  * seamless when it says so ("Ellbow Seamless S.40").
  */
-type Section = { kind: string; length: string; schedule?: string; wallClass?: string; seamless?: Seamless };
+type Section = { kind: string; length: string; schedule?: string; wallClass?: string; seamless?: Seamless; material?: string };
 /** A line that already says what kind of fitting it is. */
 const FITTING_WORD = /\b(TEE|CAP|REDUCER|BEND|ELBOW|ELL|COUPLING|NIPPLE|FLANGE)\b|°/i;
 
@@ -76,7 +83,7 @@ const FITTING_WORD = /\b(TEE|CAP|REDUCER|BEND|ELBOW|ELL|COUPLING|NIPPLE|FLANGE)\
  * CONCENTRIC", "MS LONG BEDN 3D"), as the inventory writes that kind of fitting: elbows have no
  * word, a U bend is 180°, reducers carry CONCENTRIC / ECCENTRIC as their length.
  */
-function sectionOf(text: string): Section | null {
+export function sectionOf(text: string): Section | null {
   const t = text.toUpperCase().trim();
   if (!t || t.split(/\s+/).length > 6) return null;
   // A wall for every line below: "Sch40", "SCH 80", "S.40", "S/40", "STD", "XS" or "B class", "C-CLASS", "CLASS B".
@@ -84,14 +91,16 @@ function sectionOf(text: string): Section | null {
   const sch = t.match(SCH);
   const schedule = sch ? `SCH${sch[1] ?? sch[2]}` : /\bXXS\b/.test(t) ? "XXS" : /\bXS\b/.test(t) ? "XS" : /\bSTD\b/.test(t) ? "STD" : undefined;
   const cls = t.match(/\b([A-D])\s*[-.]?\s*CLASS\b|\bCLASS\s*[-.]?\s*([A-D])\b/);
-  const wallClass = cls ? `${cls[1] ?? cls[2]} CLASS` : undefined;
+  // The user's trade words (2026-12-19): MEDIUM = B class, HEAVY = C class.
+  const wallClass = cls ? `${cls[1] ?? cls[2]} CLASS` : /\bMEDIUM\b/.test(t) ? "B CLASS" : /\bHEAVY\b/.test(t) ? "C CLASS" : undefined;
   const rest = t.replace(new RegExp(SCH.source, "g"), " ");
   // An item line has a size ("2"", "6X4", "1/2", "60X3MM"); a heading has none.
   if (/\d\s*("|”|’|'|MM|X\s*\d)|\d{3,}|\d\/\d/.test(rest)) return null;
   const kind = kindSection(rest);
   if (!kind && !schedule && !wallClass) return null;
   const seamless = seamlessOf(t);
-  return { ...(kind ?? { kind: "", length: "" }), ...(schedule ? { schedule } : {}), ...(wallClass ? { wallClass } : {}), ...(seamless ? { seamless } : {}) };
+  const material = materialOf(t);
+  return { ...(kind ?? { kind: "", length: "" }), ...(schedule ? { schedule } : {}), ...(wallClass ? { wallClass } : {}), ...(seamless ? { seamless } : {}), ...(material ? { material } : {}) };
 }
 
 /**
@@ -139,6 +148,10 @@ export function orderText(s: string): { text: string; classNote: string; centric
     .replace(/(\d)\s*(?:INCH(?:ES)?|IN)\b/gi, '$1"')
     .replace(/(\d)?\s*([½¼¾])/g, (_, whole: string | undefined, f: string) => `${whole ? `${whole} ` : ""}${UNICODE_FRACTIONS[f]}`)
     .replace(/(\d)\.(\d\/\d)(?=\s*")/g, "$1 $2")
+    // SCHEDULE 40, SCHD 40, 40 SCH.
+    .replace(/\bSCH(?:EDULE|ED|D)\b\.?/gi, "SCH")
+    .replace(/(SCH\s*[-.\/]?\s*\d{2,3})(?=(?:ELB|TEE|CAP|RED|BEND|SMLS|SEAM|EQ|LR|BW))/gi, "$1 ")
+    .replace(/(?<![\d.\/"])((?:10|20|30|40|60|80|100|120|140|160)S?)\s*-?\s*SCH\b(?!\s*[-.\/]?\s*\d)/gi, "SCH$1")
     // Photo slips in a size: "20"Xx18"", "12'x8"" (an apostrophe for the inch mark), "6x3"" (no mark).
     .replace(/(\d"?)\s*[Xx]\s*[Xx]\s*(?=\d)/g, "$1X")
     .replace(/(\d)'(?=\s*[Xx]\s*\d)/g, '$1"')
@@ -239,6 +252,8 @@ function describedLine(s: string): { text: string; note: string; centric: string
   if (!sch) return null;
   const schSmall = sch2 ? specSchedule(/^\d/.test(sch2) ? `S${sch2}` : sch2) : null;
   const words = middle.split(/[\s,]+/).filter(Boolean);
+  // A size before the last one ("ELBOW 1 1/2 INCH SCH 40", "REDUCER CONC 3" X 2" SCH 80") or a seamless item is not this form.
+  if (!words.some((w) => /^BW$|^S?A-?\d{3}|WPB/.test(w)) || /\bSHORT\b|\bSR\b|\b45\b|\b180\b/.test(tail) || seamlessOf(t) || words.some((w) => /^\d/.test(w) && !/^(?:45|90|180)(?:°|DEG)?$/.test(w))) return null;
   const has = (re: RegExp) => words.some((w) => re.test(w));
   const two = schSmall && schSmall !== sch;
   let text: string;
@@ -298,6 +313,14 @@ function splitPairs(c: ImportCandidate): ImportCandidate[] {
   return fixed.map((p) => ({ ...c, text: p, name: undefined }));
 }
 
+/** A wall class a line says itself, with no wall of its own: "2" MS ELBOW MEDIUM" is B class, HEAVY is C (the user, 2026-12-19). */
+const CLASS_WORDS = /\(?["'‘’“”]?\b(?:([A-D])["'‘’“”]?\s*[-.]?\s*CLASS|CLASS\s*[-.]?\s*["'‘’“”]?([A-D])|(MEDIUM)|(HEAVY))\b["'‘’“”]?\)?/i;
+function lineClass(text: string): { wallClass: string; rest: string } | null {
+  const m = text.match(CLASS_WORDS);
+  if (!m || /\bFLANGE|\bCL(?:ASS)?\s*\d/i.test(text)) return null;
+  return { wallClass: m[3] ? "B CLASS" : m[4] ? "C CLASS" : `${(m[1] ?? m[2]).toUpperCase()} CLASS`, rest: text.replace(m[0], " ").replace(/\s+/g, " ").trim() };
+}
+
 /** Words around an item that say nothing on their own (units, "qty", list marks). */
 const FILLER = new Set(["PCS", "PC", "PCS.", "NOS", "NOS.", "NO", "NO.", "QTY", "QTY.", "QTY:", "QUANTITY", "EACH", "PIECES", "PIECE", "UNITS", "UNIT", "NUMBERS", "-", "–", "—", ":", "=", "X", "@", "&"]);
 
@@ -344,24 +367,24 @@ function ocrStripped(n: string) {
 
 const numbers = (n: string) => new Set(n.match(/\d+(?:\.\d+)?/g) ?? []);
 
-function bigrams(s: string) {
-  const m = new Map<string, number>();
+/** A normalised name with its letter pairs counted, once for the thousands of names it is compared with. */
+type Name = { s: string; pairs: Map<string, number> };
+function counted(s: string): Name {
+  const pairs = new Map<string, number>();
   for (let i = 0; i < s.length - 1; i++) {
     const g = s.slice(i, i + 2);
-    m.set(g, (m.get(g) ?? 0) + 1);
+    pairs.set(g, (pairs.get(g) ?? 0) + 1);
   }
-  return m;
+  return { s, pairs };
 }
 
 /** Dice similarity of two normalised names (0 = nothing alike, 1 = the same). */
-function dice(a: string, b: string) {
-  if (a === b) return 1;
-  if (a.length < 2 || b.length < 2) return 0;
-  const A = bigrams(a);
-  const B = bigrams(b);
+function dice(a: Name, b: Name) {
+  if (a.s === b.s) return 1;
+  if (a.s.length < 2 || b.s.length < 2) return 0;
   let common = 0;
-  for (const [g, n] of A) common += Math.min(n, B.get(g) ?? 0);
-  return (2 * common) / (a.length - 1 + (b.length - 1));
+  for (const [g, n] of a.pairs) common += Math.min(n, b.pairs.get(g) ?? 0);
+  return (2 * common) / (a.s.length - 1 + (b.s.length - 1));
 }
 
 /**
@@ -488,7 +511,8 @@ type Prepared = {
   /** desc without decimal points, for an OCR read that lost one ("45MM" for "4.5MM"). */
   dotless: string;
   note: string;
-  withNote: string;
+  /** Its name, and its name with its note, to compare a line's with. */
+  names: { bare: Name; withNote: Name };
   descNums: Set<string>;
   noteNums: Set<string>;
   words: Set<string>;
@@ -502,43 +526,47 @@ type Ranked = ImportMatch & { name: string };
 
 /** Words that say what a thing is (TEE, CAP, ELBOW, CTW...). Units and "Standard" don't count. */
 const GENERIC = new Set(["MM", "SCH", "STD", "STANDARD", "INCH", "INCHES", "IN", "NB", "NOS", "NO", "PCS", "PC", "QTY", "OF", "AND", "THE", "WITH"]);
-const wordsOf = (s: string) => (s.toUpperCase().match(/[A-Z]{2,}/g) ?? []).filter((w) => !GENERIC.has(w));
+/** (The X of 2"XSCH40 is no part of a word: 11/2"X1"SCH40 has none.) */
+const wordsOf = (s: string) => (s.toUpperCase().replace(/X(?=SCH|STD|XX?S\b)/g, " ").match(/[A-Z]{2,}/g) ?? []).filter((w) => !GENERIC.has(w));
 /** The same, without the "X" between a size and the next word ("2"XSCH40 TEE" -> TEE). */
 const kindOf = (s: string) => wordsOf(s.toUpperCase().replace(/(?<=["'\d\s])X(?=[A-Z])/g, " ")).filter((w) => w !== "XS" && w !== "XXS");
 
-function textScore(text: string, target: string) {
-  if (!target) return 0;
-  if (text === target) return 1;
-  const ratio = Math.min(text.length, target.length) / Math.max(text.length, target.length);
+function textScore(text: Name, target: Name) {
+  if (!target.s) return 0;
+  if (text.s === target.s) return 1;
+  const ratio = Math.min(text.s.length, target.s.length) / Math.max(text.s.length, target.s.length);
   // One name inside the other counts only when they are of similar length.
-  if (ratio >= 0.5 && (target.includes(text) || text.includes(target))) return 0.72 + 0.2 * ratio;
+  if (ratio >= 0.5 && (target.s.includes(text.s) || text.s.includes(target.s))) return 0.72 + 0.2 * ratio;
   return 0.9 * dice(text, target);
 }
 
-/**
- * How well a name (and its note / length, if the file has one) fits an inventory item.
- * Can go a little over 1 when the length also agrees, so that it wins over the same name with
- * another length.
- */
-function similarity(name: string, note: string, p: Prepared) {
-  // Item names always carry a size ("114XSCH40", "4\"X4.5MM TEE"): words without a digit are not items.
-  if (!/\d/.test(name)) return 0;
-  let s = Math.max(textScore(name, p.desc), textScore(note ? name + note : name, p.withNote));
-  // Same name once the decimal points are ignored: a likely match, but always to be checked.
-  if (s < 0.9 && name.replace(/\./g, "") === p.dotless) s = 0.9;
-  if (note && p.note && note === p.note) s += 0.05;
-  // A concentric reducer is not an eccentric one, however alike the names.
-  if (note && p.note && note !== p.note && /CENTRIC/.test(note + p.note)) s = Math.min(s, 0.85);
-  return s;
-}
+/** How well a line's name (and its note / length, if the file has one) fits each inventory item. */
+const nameScore = (name: string, note: string) => {
+  const bare = counted(name);
+  const withNote = note ? counted(name + note) : bare;
+  const dotless = name.replace(/\./g, "");
+  /** Can go a little over 1 when the length also agrees, so that it wins over the same name with another length. */
+  return (p: Prepared): number => {
+    // Item names always carry a size ("114XSCH40", "4\"X4.5MM TEE"): words without a digit are not items.
+    if (!/\d/.test(name)) return 0;
+    let s = Math.max(textScore(bare, p.names.bare), textScore(withNote, p.names.withNote));
+    // Same name once the decimal points are ignored: a likely match, but always to be checked.
+    if (s < 0.9 && dotless === p.dotless) s = 0.9;
+    if (note && p.note && note === p.note) s += 0.05;
+    // A concentric reducer is not an eccentric one, however alike the names.
+    if (note && p.note && note !== p.note && /CENTRIC/.test(note + p.note)) s = Math.min(s, 0.85);
+    return Math.round(s * 1000) / 1000;
+  };
+};
 
 /** Best matches for a name, trying the OCR-corrected spelling too. */
 function rank(name: string, note: string, inventory: Prepared[]): Ranked[] {
   const variants = [...new Set([name, ocrFixed(name), ocrStripped(name)])];
   const best = new Map<string, Ranked>();
   for (const v of variants) {
+    const scoreOf = nameScore(v, note);
     for (const p of inventory) {
-      const score = Math.round(similarity(v, note, p) * 1000) / 1000;
+      const score = scoreOf(p);
       if (score < 0.45) continue;
       const prev = best.get(p.item.id);
       if (!prev || score > prev.score) best.set(p.item.id, { item: p.item, score, name: v });
@@ -575,40 +603,60 @@ function sizeDistance(line: PipeSize, lineKind: Set<string>, p: Prepared, lineSe
   return d + (line.family === s.family ? 0 : 0.5) + (line.code && s.code && line.code !== s.code ? 0.05 : 0);
 }
 
-/** Finds the inventory items that best match each line of the uploaded list. */
-export function matchCandidates(candidates: ImportCandidate[], inventory: PickerItem[]): ImportRow[] {
+/** The inventory made ready for matching, once for each list of items (a file is matched two or three times over). */
+const ready = new WeakMap<PickerItem[], ReturnType<typeof prepare>>();
+function prepare(inventory: PickerItem[]) {
   const prepared: Prepared[] = inventory.map((item) => {
-    const desc = normalizeName(item.description);
+    // A reducer kept without the word ("2"X1"SCH40" with note CONCENTRIC) is a reducer all the same.
+    const bare = /^\s*(?:CONCENTRIC|ECCENTRIC)\s*$/i.test(item.note ?? "") && !/REDUC|\bRED\b/i.test(item.description);
+    const name = bare ? `${item.description} REDUCER` : item.description;
+    const desc = normalizeName(name);
     const note = normalizeName(item.note ?? "");
     return {
       item,
       desc,
       dotless: desc.replace(/\./g, ""),
       note,
-      withNote: desc + note,
+      names: { bare: counted(desc), withNote: counted(desc + note) },
       descNums: numbers(desc),
       noteNums: numbers(note),
-      words: new Set(wordsOf(`${item.description} ${item.note ?? ""}`)),
+      words: new Set(wordsOf(`${name} ${item.note ?? ""}`)),
       size: pipeSize(desc),
-      kind: new Set(kindOf(item.description)),
+      kind: new Set(kindOf(name)),
       seamless: seamlessOf(`${item.description} ${item.note ?? ""}`),
     };
   });
   const byId = new Map(prepared.map((p) => [p.item.id, p]));
-  const vocabulary = new Set(prepared.flatMap((p) => [...p.words]));
+  /** The inventory's names as they are written there: a line written the same way is that item, before any rule about wording. */
+  const names = new Set(prepared.flatMap((p) => [normalizeName(p.item.description), normalizeName(`${p.item.description}${p.item.note ?? ""}`)]));
+  // The words of the inventory's names, and the steel grades in them (WPL6, WP-22).
+  const vocabulary = new Set(prepared.flatMap((p) => [...p.words, ...(p.item.description.toUpperCase().match(/(?<![A-Z\d])WP[A-Z]*-?\d+/g) ?? [])]));
   const kinds = new Set(prepared.flatMap((p) => [...p.kind]));
+  return { prepared, byId, names, vocabulary, kinds };
+}
+
+/** Finds the inventory items that best match each line of the uploaded list. */
+export function matchCandidates(candidates: ImportCandidate[], inventory: PickerItem[]): ImportRow[] {
+  const kept = ready.get(inventory) ?? prepare(inventory);
+  ready.set(inventory, kept);
+  const { prepared, byId, names, vocabulary, kinds } = kept;
   const rows: ImportRow[] = [];
   /** The heading the lines are under ("MS TEE"), and the last row number seen ("1", "2", ...). */
-  let section: Section | null = null;
+  let running: Section | null = null;
   let lastSerial = 0;
 
   for (const raw of candidates.flatMap(splitPairs)) {
     // A heading over a block of a purchase order: the lines below it are that kind of fitting.
     const heading = raw.qty == null ? sectionOf(raw.name ?? raw.text) : null;
-    if (heading) {
-      section = heading;
+    if (heading || raw.heading) {
+      running = heading;
       continue;
     }
+    // The heading of the line's own column (MEDIUM, SEAMLESS SCH-40, CONCENTRIC), with what the block's heading says.
+    const own = raw.section ? sectionOf(raw.section) : null;
+    let section: Section | null = own ? { ...running, ...own, kind: own.kind || (running?.kind ?? ""), length: own.length || (running?.length ?? "") } : running;
+    /** Everything the file says on this line. */
+    const said0 = `${raw.name ?? raw.text} ${raw.note ?? ""}`;
     // A purchase-order line: "3 2’’ B/3 MM" = row 3, 2" with a 3 mm wall, B class.
     let source = (raw.name ?? raw.text).trim();
     const parts = source.split(/\s+/);
@@ -619,10 +667,25 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       lastSerial = serial;
       source = parts.slice(1).join(" ");
     }
-    const spec = specLine(source) ?? describedLine(source);
-    const read = spec ? { text: spec.text, classNote: spec.note, centric: spec.centric } : orderText(source);
+    const asNamed = names.has(normalizeName(source));
+    const spec = asNamed ? null : (specLine(source) ?? describedLine(source));
+    const typed = spec ? null : orderText(source);
+    const read = spec ? { text: spec.text, classNote: spec.note, centric: spec.centric } : { ...typed!, text: asNamed ? typed!.text : plainSizes(typed!.text) };
     const bore = spec ? null : nominalBore(read.text, section != null);
-    const order = bore ? { ...read, text: bore } : read;
+    const order = bore ? { ...read, text: bore } : { ...read };
+    // A class the line says itself (or its note column does) and no wall: as under a heading of that class.
+    const WALL = /SCH\s*\d|\bSTD\b|\bXX?S\b|\d\s*MM\b|\d{2,}(?:\.\d+)?\s*[Xx]\s*\d+(?:\.\d+)?(?![\d."\/])/i;
+    const said = spec || asNamed || order.classNote ? null : lineClass(order.text);
+    const noted = said || spec || order.classNote || section?.wallClass || section?.schedule ? null : raw.note && lineClass(raw.note);
+    if (said && !WALL.test(said.rest) && /\d\s*"/.test(said.rest)) {
+      section = { ...(section ?? { kind: "", length: "" }), schedule: undefined, wallClass: said.wallClass };
+      order.text = said.rest;
+    } else if (noted && !WALL.test(order.text) && /\d\s*"/.test(order.text)) {
+      section = { ...(section ?? { kind: "", length: "" }), wallClass: noted.wallClass };
+    }
+    // The trade's usual words ("MS ELBOW ... 90 DEG LR", "EQUAL TEE", "END CAP") in the inventory's way.
+    const plain = spec || asNamed ? null : tradeLine(order.text, vocabulary);
+    if (plain) order.text = plain.text;
     // The heading's wall for a line that gives none (a list typed under "Sch40", "B class", "sch40 tee").
     const ownWall = Boolean(order.classNote) || /SCH\s*\d|\bSTD\b|\bXX?S\b|\d\s*MM\b|CLASS/i.test(order.text);
     let lineText = order.text;
@@ -644,7 +707,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     // Only a line with a size is an item (the letterhead repeated on every page is not).
     const sized = /\d\s*"|\d\s*X\s*\d|\d\s*MM\b/i.test(lineText);
     const kindAdded = sized && section != null && section.kind !== "" && !FITTING_WORD.test(lineText);
-    const whole = Boolean(raw.tableRow || (sized && (spec || numbered || order.classNote || order.centric || kindAdded || scheduleAdded || classOnly)));
+    const whole = Boolean(raw.tableRow || (sized && (spec || (plain && /SCH|STD|XX?S|MM/.test(plain.text)) || numbered || order.classNote || order.centric || kindAdded || scheduleAdded || classOnly)));
     const itemText = kindAdded ? `${lineText} ${section!.kind}` : lineText;
     // A whole line that is the item (a numbered order line) is read like a table cell.
     const c: ImportCandidate = whole ? { ...raw, text: itemText, name: itemText, tableRow: true } : { ...raw, text: itemText, ...(raw.name ? { name: itemText } : {}) };
@@ -658,16 +721,20 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     // The file's note column: a length is compared with the inventory length, anything else
     // ("B CLASS") is the customer's own note and plays no part in finding the item.
     // A reducer under a "CONCENTRIC" heading has that length, like in the inventory.
-    const fileLength = c.note && isLength(c.note) ? c.note.trim() : order.centric || (section?.length ?? "");
+    const fileLength = c.note && isLength(c.note) ? c.note.trim() : order.centric || plain?.length || (section?.length ?? "");
     const note = fileLength ? normalizeName(fileLength) : "";
     // A table row shows its item (and code) only; its note is shown on its own.
     let text = c.tableRow ? [c.code, c.name].filter(Boolean).join(" ") || c.text : c.text;
     let qty = c.qty;
     let fileNote = c.note && !isLength(c.note) ? c.note.trim() : order.classNote || section?.wallClass || "";
+    // A class said by the line's column shows next to a note of its own; words the name left over are its note too.
+    if (section?.wallClass && classOnly && !fileNote.toUpperCase().includes(section.wallClass)) fileNote = [section.wallClass, fileNote].filter(Boolean).join(", ");
+    if (plain?.note && !fileNote.toUpperCase().includes(plain.note)) fileNote = [fileNote, plain.note].filter(Boolean).join(", ").slice(0, 100);
     // Seamless as the line says it ("2"XSCH40（SMLS）"), else as its heading does ("Ellbow Seamless S.40").
     const ownSeamless = seamlessOf(`${raw.name ?? raw.text} ${raw.note ?? ""}`);
     const lineSeamless = ownSeamless ?? section?.seamless ?? null;
     // The heading's word shows in the line's note, so the user (and the AI's check) see it.
+    if (section?.material && !materialOf(said0)) fileNote = [fileNote, section.material.toUpperCase()].filter(Boolean).join(", ");
     if (!ownSeamless && section?.seamless) fileNote = [fileNote, section.seamless === "SMLS" ? "SEAMLESS" : section.seamless === "SEMI-SMLS" ? "SEMI-SEAMLESS" : "NOT SEAMLESS"].filter(Boolean).join(", ");
     let matches = rank(normalizeName(words.join(" ")), note, prepared);
     if (!c.tableRow && words.length && /^\d{1,2}[.)]\d/.test(words[0])) {
@@ -684,6 +751,8 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     // longest exact name wins); the quantity is then the first whole number after them. A table
     // cell is the item itself, so it is only searched like this when nothing fits at all.
     const searchWords = !c.tableRow ? !matches[0] || matches[0].score < 0.92 : !matches[0] || matches[0].score < 0.6;
+    // Words nobody here knows keep the line red: in a table's cell every one, in a sentence those that name another item.
+    let odd = plain ? (raw.tableRow ? plain.odd : barredWords(plain.odd)) : spec ? oddWords(spec.note) : [];
     if (searchWords) {
       let best: { key: number; start: number; end: number; matches: Ranked[] } | null = null;
       for (let i = 0; i < words.length; i++) {
@@ -699,6 +768,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
         // A table cell is the item: its sizes are checked against the whole cell ("12" X 6MM" is not 12"XSTD).
         matches = c.tableRow ? best.matches.map((m) => ({ ...m, name: normalizeName(words.join(" ")) })) : best.matches;
         if (!c.tableRow) text = [leadingCode ? tokens[0] : "", ...words.slice(best.start, best.end)].filter(Boolean).join(" ");
+        else odd = [...odd, ...oddWords([...words.slice(0, best.start), ...words.slice(best.end)].join(" "))];
         if (qty == null && !c.qtyFromColumn) {
           const q = words.slice(best.end).find((w) => WHOLE.test(w) && Number(w.replace(/,/g, "")) > 0);
           if (q) qty = Number(q.replace(/,/g, ""));
@@ -714,17 +784,22 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     const tied = keep.filter((m) => keep[0] && m.score >= keep[0].score - 0.01);
     if (tied.length > 1) {
       const same = (a: PickerItem, b: PickerItem) =>
-        normalizeName(a.description) === normalizeName(b.description) &&
+        // The same name ("3"X2"XSCH40 REDUCER" and "3"X2"SCH40", both CONCENTRIC, are one reducer).
+        byId.get(a.id)!.desc === byId.get(b.id)!.desc &&
         normalizeName(a.note ?? "") === normalizeName(b.note ?? "") &&
         Number(a.unit_price) === Number(b.unit_price) &&
-        Number(a.weight_kg) === Number(b.weight_kg) &&
-        normalizeName(a.actual_weight ?? "") === normalizeName(b.actual_weight ?? "");
+        (a.weight_kg == null || b.weight_kg == null || Number(a.weight_kg) === Number(b.weight_kg)) &&
+        (!a.actual_weight || !b.actual_weight || normalizeName(a.actual_weight) === normalizeName(b.actual_weight));
       if (tied.every((m) => same(m.item, tied[0].item))) {
-        keep = [tied[0], ...keep.filter((m) => !tied.includes(m))];
+        // The one that says the most (its weight).
+        const full = tied.find((m) => m.item.weight_kg != null) ?? tied[0];
+        keep = [full, ...keep.filter((m) => !tied.includes(m))];
       } else {
         // "2"XSCH40" and "2"XSCH40 90°" both in the inventory: the name as written wins.
         const says90 = /\b90\s*(°|DEG)/i.test(c.text);
-        const asWritten = tied.filter((m) => /\b90\s*°/.test(m.item.description) === says90);
+        // ... and so does the very name the file has (6"X5"XSCH40 REDUCER, next to a 6"X5"SCH40 of another price).
+        const named = tied.filter((m) => normalizeName(m.item.description) === normalizeName(source));
+        const asWritten = named.length === 1 ? named : tied.filter((m) => /\b90\s*°/.test(m.item.description) === says90);
         if (asWritten.length === 1) keep = [{ ...asWritten[0], score: asWritten[0].score + 0.02 }, ...keep.filter((m) => m !== asWritten[0])];
       }
     }
@@ -807,10 +882,11 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     const otherKind = top != null && [...top.kind].some((w) => !lineKind.has(w));
     if (size && (itemIssues.includes("size") || itemIssues.includes("missing") || (itemIssues.includes("fuzzy") && otherKind))) {
       const distance = new Map(prepared.filter((p) => p.size?.key === size.key).map((p) => [p, sizeDistance(size, lineKind, p, lineSeamless) - (samePipe(p) ? 1000 : 0)]));
+      const scoreOf = nameScore(lineName, note);
       const same = [...distance.keys()]
         .sort((a, b) => distance.get(a)! - distance.get(b)!)
         .slice(0, 5)
-        .map((p) => keep.find((m) => m.item.id === p.item.id) ?? { item: p.item, score: Math.round(similarity(lineName, note, p) * 1000) / 1000, name: lineName });
+        .map((p) => keep.find((m) => m.item.id === p.item.id) ?? { item: p.item, score: scoreOf(p), name: lineName });
       // A photo that lost a decimal point ("4"X45MM TEE" for 4"X4.5MM TEE) keeps that item first.
       const pinned = top && keep[0].name.replace(/\./g, "") === top.dotless ? [keep[0]] : [];
       if (same.length) {
@@ -824,13 +900,42 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
     // to a plain item, and the red line says why.
     const closest = keep[0] && byId.get(keep[0].item.id)!;
     const otherMake = Boolean(closest && seamlessDiffers(lineSeamless, closest.seamless));
-    if (otherMake && !itemIssues.includes("size")) itemIssues = [...itemIssues.filter((x) => x !== "fuzzy"), "size"];
-    const why = otherMake ? `The file says ${seamlessWords(lineSeamless)}; ${closest!.item.description} in the inventory is ${seamlessWords(closest!.seamless)}.` : "";
+    // Another steel (stainless, an alloy, WPL6), or other goods (a pipe, a coupling, a flange), is another item too.
+    const steel = materialOf(said0) ?? section?.material ?? null;
+    const itemSteel = closest ? materialOf(`${closest.item.description} ${closest.item.note ?? ""}`) : null;
+    const otherSteel = Boolean(closest && steel !== itemSteel);
+    const itemGoods = closest ? goodsOf(closest.item.description) : new Set<string>();
+    const otherGoods = closest ? [...goodsOf(raw.name ?? raw.text)].filter((g) => !itemGoods.has(g)) : [];
+    if ((otherMake || otherSteel || otherGoods.length) && !itemIssues.includes("size")) itemIssues = [...itemIssues.filter((x) => x !== "fuzzy"), "size"];
+    // A length (or a U bend's centre distance) the line gives that the item doesn't have.
+    const lineLength = plain?.length ? normalizeName(plain.length) : "";
+    const otherLength = Boolean(closest && lineLength && closest.note !== lineLength && !closest.desc.includes(lineLength));
+    if (otherLength && !itemIssues.length) itemIssues = ["size"];
+    if (closest && odd.length && !itemIssues.length) itemIssues = ["fuzzy"];
+    const why = otherMake
+      ? `The file says ${seamlessWords(lineSeamless)}; ${closest!.item.description} in the inventory is ${seamlessWords(closest!.seamless)}.`
+      : otherSteel
+        ? `The file says ${steel ?? "plain carbon steel"}; ${closest!.item.description} in the inventory is ${itemSteel ?? "plain carbon steel"}.`
+        : otherGoods.length
+          ? `The file asks for a ${otherGoods.join(" ").toLowerCase()}.`
+          : otherLength
+            ? `The file gives ${plain!.length}; the item in the inventory ${closest!.item.note ? `is ${closest!.item.note}` : "gives no length"}.`
+            : closest && odd.length
+              ? `The file also says “${[...new Set(odd)].join(" ")}”.`
+              : "";
     const issues = [...itemIssues];
+    // The file's own words are shown (with the heading of the column the quantity is in), not the ones it was matched by.
+    const fromHeading = (kindAdded && !own) || (scheduleAdded && !own);
+    // ... and with the wall or kind the block's own heading gives it ("MS FITTINGS SCH 40" over ELBOW | TEE | CAP).
+    const said2 = [source, raw.section ?? "", own && scheduleAdded && !own.schedule ? section!.schedule! : "", own && kindAdded && !own.kind ? section!.kind : ""];
+    const written = said2.reduce((a, b) => (!b || a.toUpperCase().includes(b.toUpperCase()) ? a : `${a} ${b}`));
+    const readAs = text;
+    if ((plain || own) && !fromHeading && (c.tableRow || plain)) text = written.slice(0, 200);
     if (qty == null) issues.push("qty-missing");
-    else if (c.qtyConf != null && c.qtyConf < 80) issues.push("qty-unclear");
+    if (c.qtyWhy || (qty != null && c.qtyConf != null && c.qtyConf < 80)) issues.push("qty-unclear");
     rows.push({
       text,
+      ...(readAs !== text ? { read: readAs } : {}),
       qty,
       matches: keep.map(({ item, score }) => ({ item, score: Math.min(1, score) })),
       status: !keep.length ? "none" : itemIssues.length ? "check" : "matched",
@@ -838,6 +943,7 @@ export function matchCandidates(candidates: ImportCandidate[], inventory: Picker
       ...(fileLength ? { length: fileLength } : {}),
       ...(fileNote ? { note: fileNote } : {}),
       ...(why ? { why } : {}),
+      ...(c.qtyWhy ? { qtyWhy: c.qtyWhy } : {}),
     });
   }
   return rows;

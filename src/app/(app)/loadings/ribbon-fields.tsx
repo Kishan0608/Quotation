@@ -416,46 +416,6 @@ function CompanyPicker({ companies, companyId, onCompany }: { companies: Shippin
   );
 }
 
-const pctText = (x: number) => String(Math.round(x * 100) / 100);
-
-/**
- * Increase %: how much the INVOICE raises the list price of the items with no quotation or previous
- * loading price (the user, 2026-12-18). Empty, it is the average of the other items' differences
- * (shown greyed in the box); a % typed there is used instead; the button goes back to the average.
- */
-function IncreaseBox({ auto, value, onCommit }: { auto: number; value: number | null; onCommit: (pct: number | null) => void }) {
-  return (
-    <div className="flex shrink-0 flex-col gap-1 text-[10.5px] leading-none font-medium text-[#616161]">
-      <span title="The price increase on the INVOICE for items with no quotation or previous loading price">Increase %</span>
-      <span className="flex items-center gap-1">
-        <RibbonText
-          key={`inc:${value ?? ""}`}
-          label=""
-          value={value == null ? "" : pctText(value)}
-          onCommit={(v) => {
-            const t = v.replace(/[%\s,]/g, "");
-            if (!t) return onCommit(null);
-            const n = Number(t);
-            if (Number.isFinite(n) && n >= -100 && n <= 1000) onCommit(n);
-          }}
-          width="w-16"
-          placeholder={`${pctText(auto)} avg`}
-        />
-        <button
-          type="button"
-          onClick={() => onCommit(null)}
-          disabled={value == null}
-          title={`Back to the average of the others (${pctText(auto)}%)`}
-          aria-label="Back to the average"
-          className="grid size-6 place-items-center rounded border border-[#d0d0d0] bg-white text-[#444] transition-colors hover:border-[#217346] hover:text-[#217346] disabled:opacity-40"
-        >
-          <RefreshCw className="size-3.5" />
-        </button>
-      </span>
-    </div>
-  );
-}
-
 type Props = {
   consignee: string;
   invoiceNo: string;
@@ -483,11 +443,6 @@ type Props = {
   /** The company now on the letterhead (matched by name), or null. */
   companyId?: string | null;
   onCompany?: (company: ShippingCompanyPick) => void;
-  /**
-   * The INVOICE's price increase for the items with no quotation / previous loading price (shown on
-   * the INVOICE tab): `auto` = the average of the others (%), `value` = the % typed (null = auto).
-   */
-  increase?: { auto: number; value: number | null; onCommit: (pct: number | null) => void };
   /** More boxes after these (the quotation search). */
   children?: ReactNode;
 };
@@ -516,7 +471,6 @@ export function LoadingRibbonFields({
   companies,
   companyId,
   onCompany,
-  increase,
   children,
 }: Props) {
   return (
@@ -543,7 +497,6 @@ export function LoadingRibbonFields({
           }}
         />
       </div>
-      {increase ? <IncreaseBox {...increase} /> : null}
       {children ? <div className="flex max-w-[8rem] min-w-[4.5rem] flex-[1_1_7rem] flex-col gap-1 text-[10.5px] leading-none font-medium text-[#616161]">Quotation{children}</div> : null}
     </>
   );

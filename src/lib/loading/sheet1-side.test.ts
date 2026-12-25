@@ -116,11 +116,12 @@ describe("an uploaded China file: every text at the side and under the table com
 
   it("ACTUAL WEIGHT on the totals row, its red copy a formula; 总货值 under the table with its $ format", () => {
     const { s1, at } = draw();
-    assert.deepEqual([at("H10"), at("I10"), at("J10"), at("K10"), at("L10")], ["ACTUAL WEIGHT", "27.385", "27.385", "TONS", "ON B/L"]);
-    assert.equal(s1.cells.J10.f, "=I10");
-    assert.equal(s1.cells.J10.s?.color, "#FF0000");
-    // File row 20 is 11 rows under its totals row 9; Sheet1's totals row is 10 (a spare row before it).
-    assert.deepEqual([at("E21"), at("F21")], ["总货值：", "$45,646"]);
+    // No spare row before the totals (2026-12-19): the totals row is 9, as the file's.
+    assert.deepEqual([at("H9"), at("I9"), at("J9"), at("K9"), at("L9")], ["ACTUAL WEIGHT", "27.385", "27.385", "TONS", "ON B/L"]);
+    assert.equal(s1.cells.J9.f, "=I9");
+    assert.equal(s1.cells.J9.s?.color, "#FF0000");
+    // File row 20 is 11 rows under its totals row 9.
+    assert.deepEqual([at("E20"), at("F20")], ["总货值：", "$45,646"]);
   });
 
   it("the China team's own columns stay out (SUPPLIER, ITEMS NO., LOADING CHARGES, TOTAL)", () => {
@@ -130,8 +131,51 @@ describe("an uploaded China file: every text at the side and under the table com
 
   it("a line taken out: the totals-row cells move up with the totals row", () => {
     const { s1, at } = draw(sheet.items.slice(0, 1));
-    assert.deepEqual([at("H9"), at("I9"), at("J9")], ["ACTUAL WEIGHT", "27.385", "27.385"]);
-    assert.equal(s1.cells.J9.f, "=I9");
-    assert.equal(at("E20"), "总货值：");
+    assert.deepEqual([at("H8"), at("I8"), at("J8")], ["ACTUAL WEIGHT", "27.385", "27.385"]);
+    assert.equal(s1.cells.J8.f, "=I8");
+    assert.equal(at("E19"), "总货值：");
+  });
+});
+
+describe("a file with a line of its own under the title (FPP314 KUPARAMJI, the user, 2026-12-25)", () => {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet("Sheet1");
+  const put = (a: string, v: ExcelJS.CellValue) => (ws.getCell(a).value = v);
+  put("A1", "FPP314 KUPARAMJI 1ST SHIPMENT");
+  put("A2", "KUPARAMJI ORDER");
+  ws.mergeCells("A2:K2");
+  ws.getCell("A2").font = { size: 20, color: { argb: "FFFF0000" } };
+  put("A3", "2026-12-18发货明细 FOR CUSTOMER KUPARAMJI");
+  put("A5", "1.箱号：EGSU3339247 铅封：EMCGFM8565 LOAD IN SIKAI ①箱");
+  ["MONTEX FORGE", "SILVER SPRING", "PLOT NO.G-6", "Taloja", "City:Taloja", "Postal Code", "Country: India"].forEach((t, i) => put(`L${i + 1}`, t));
+  ["SUPPLIER", "ITEMS NO.", "ITEMS", "WT IN KGS", "RMB/PCS", "QTY", "TOTAL KG", "AMOUNT", "NOTE", "LOADING CHARGES", "TOTAL"].forEach((h, i) => (ws.getCell(7, i + 1).value = h));
+  put("C8", "18X39.7MM FLANGE");
+  put("D8", 10);
+  put("E8", 20);
+  put("F8", 3);
+  put("M9", "HUAXUN-EMC-SHIPPING LINE");
+  put("M10", "BL NUMBER：141601531889A");
+  put("M11", "CONTAINER TYPE：1X 20FT CONT.");
+  put("F12", 3);
+  const read = readLoadingWorkbook(wb)!;
+  const doc = { containers: read.containers, items: read.items, loading_date: read.date, title: read.title };
+  const { sheet, layout } = buildSheet1(doc);
+  const at = (a: string) => sheet.cells[a]?.v;
+
+  it("no line is lost: every line keeps the file's own row", () => {
+    assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((r) => at(`H${r}`)), ["MONTEX FORGE", "SILVER SPRING", "PLOT NO.G-6", "Taloja", "City:Taloja", "Postal Code", "Country: India"]);
+    assert.equal(at("A2"), "KUPARAMJI ORDER");
+    assert.equal(sheet.cells.A2.s?.color, "#FF0000");
+    assert.ok(sheet.merges.includes("A2:G2") && sheet.merges.includes("A3:G4"));
+    assert.deepEqual([layout.blocks[0].dateRow, layout.blocks[0].headRow, at("A7"), at("A8")], [3, 7, "ITEMS", "18X39.7MM FLANGE"]);
+  });
+
+  it("BL NUMBER and a container type lower down are read", () => {
+    assert.deepEqual([read.blNo, read.containerType], ["141601531889A", "1X 20FT CONT."]);
+  });
+
+  it("column widths typed on the screen are Sheet1's, also past its last column", () => {
+    const wide = buildSheet1({ ...doc, containers: doc.containers.map((c) => ({ ...c, col_widths: { "0": 60, "30": 20 } })) }).sheet;
+    assert.deepEqual([wide.widths[0], wide.widths[1], wide.widths[30]], [60, sheet.widths[1], 20]);
   });
 });

@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { authorize } from "@/lib/auth/dal";
-import { readWithAi } from "@/lib/import/ai-reader";
+import { readCheck, readWithAi } from "@/lib/import/ai-reader";
 import { extractCandidates, importKind, IMPORT_MAX_BYTES, type Extracted } from "@/lib/import/extract";
 import { matchCandidates } from "@/lib/import/match";
 import type { PickerItem } from "@/lib/inventory/types";
@@ -44,7 +44,7 @@ export async function POST(request: NextRequest) {
   // The AI reader first; when it isn't set up or fails, the standard reader below reads the file.
   const ai = await readWithAi(buf, kind, file.type, inventory);
   if (ai) {
-    return NextResponse.json({ kind, ocr: false, ai: ai.ai, rows: ai.rows, text: ai.text.slice(0, 20_000), note: ai.note ?? null }, { headers: NO_STORE });
+    return NextResponse.json({ kind, ocr: false, ai: ai.ai, rows: ai.rows, text: ai.text.slice(0, 20_000), note: ai.note ?? null, check: ai.check ?? null }, { headers: NO_STORE });
   }
 
   let extracted: Extracted;
@@ -58,8 +58,9 @@ export async function POST(request: NextRequest) {
   }
 
   const rows = matchCandidates(extracted.candidates, inventory);
+  const check = extracted.ocr ? { ok: false, text: "Read without the AI, by the simple picture reader: compare every line with the picture." } : readCheck({ ...extracted, rows }, null);
   return NextResponse.json(
-    { kind, ocr: extracted.ocr, rows, text: extracted.text.slice(0, 20_000), note: extracted.note ?? null },
+    { kind, ocr: extracted.ocr, rows, text: extracted.text.slice(0, 20_000), note: extracted.note ?? null, check: check ?? null },
     { headers: NO_STORE },
   );
 }

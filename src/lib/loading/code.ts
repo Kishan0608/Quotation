@@ -30,6 +30,18 @@ export function codeInTitle(title: string): string | null {
   return m ? m[1].replace(/\s/g, "").toUpperCase() : null;
 }
 
+/**
+ * The number of a quotation (or loading) out of its whole name, for the narrow price columns (the
+ * user, 2026-12-25: only the price and the quotation number): "FPP316 NOIDA 2026-12-19(1)" ->
+ * "FPP316", "289 B18" -> "289"; a saved quotation's "QT-2026-0006" stays. "" when a long file name has none.
+ */
+export function shortRef(ref: string): string {
+  const t = ref.trim().replace(/^copy of\s+/i, "");
+  const saved = t.match(/^[A-Za-z]{1,6}-\d{4}-\d+/);
+  if (saved) return saved[0].toUpperCase();
+  return codeInTitle(t) ?? t.match(/^\d{1,6}(?=\s)/)?.[0] ?? (t.length <= 14 ? t : "");
+}
+
 /** The title with its leading name changed to `code` (or `code` put in front when it has none). */
 export function titleWithCode(title: string, code: string): string {
   const t = title.trim();

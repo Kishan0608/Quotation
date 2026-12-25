@@ -6,7 +6,8 @@ import { ACT, INVOICE_SHEETS, readActInv, withoutRateCell } from "./invoice-shee
 import { sheet1Virtual } from "./sheet1";
 import { DEFAULT_DESCRIPTION, type LoadingDoc, type SideCell } from "./types";
 import { evaluate, mapRefs, parseAddr, unresolveNames, type Border, type CellStyle, type WbCell, type WbSheet, type Workbook } from "./workbook";
-import { readLoadingSheet, type Cell, type LoadingSheet } from "./china-file";
+import { isBandLine, readLoadingSheet, type Cell, type LoadingSheet } from "./china-file";
+import { clientInDetails } from "./consignee";
 
 /** A worksheet as rows of plain values (row 0 = Excel row 1, column 0 = A). */
 export function sheetRows(ws: Worksheet): Cell[][] {
@@ -87,6 +88,29 @@ export function sideCells(ws: Worksheet, sheet: LoadingSheet): { side: SideCell[
   ws.eachRow({ includeEmpty: false }, (row, rn) => {
     const R = rn - 1;
     if (R > 600) return;
+    // A line of its own between the title and the date line ("KUPARAMJI ORDER", FPP314; the user,
+    // 2026-12-25): the date line and the band take the 4 rows over the heading, this stands above
+    // them. Kept over A:G, as the title.
+    if (R >= 1 && R < heads[0] - 4) {
+      const parts: { text: string; cell: typeof row extends { getCell(n: number): infer C } ? C : never }[] = [];
+      for (let cn = 1; cn <= Math.min(side, 60); cn++) {
+        const cell = row.getCell(cn);
+        if (cell.isMerged && cell.master.address !== cell.address) continue;
+        const shown = cellToValue(cell.value);
+        const text = shown == null ? "" : String(shown).trim();
+        if (text) parts.push({ text, cell });
+      }
+      const text = parts.map((p) => p.text).join(" ").slice(0, 2000);
+      if (text && !isBandLine(text)) {
+        const x: SideCell = { at: "head", r: R - heads[0], c: 0, v: text, cs: 7 };
+        const s = readCellStyle(parts[0].cell as Parameters<typeof readCellStyle>[0]);
+        if (s) x.s = s;
+        const m = merges.get(parts[0].cell.address.toUpperCase());
+        const rs = m ? Math.min(m.r2, heads[0] - 5) - m.r1 + 1 : 1;
+        if (rs > 1) x.rs = rs;
+        out[0].push(x);
+      }
+    }
     row.eachCell({ includeEmpty: false }, (cell, cn) => {
       if (cell.isMerged && cell.master.address !== cell.address) return;
       const c = colOf(cn - 1);
@@ -372,7 +396,7 @@ export function parseLoadingExcelFile(
   const series = itemSheet?.series || fromName?.series || DEFAULT_SERIES;
   const loadingNo = itemSheet?.loadingNo ?? fromName?.loading_no ?? 0;
   const title = itemSheet?.title || loadingCode({ series, loading_no: loadingNo || 1 });
-  const customerName = itemSheet?.clientInfo[0] ?? "";
+  const customerName = clientInDetails(itemSheet?.clientInfo.join("\n") ?? "");
   const guessed = opts.parties?.length ? guessParty(opts.parties, title, customerName) : null;
   const party = guessed || folderParty(opts.relativePath, opts.fileName) || titleCode(title) || customerName;
 

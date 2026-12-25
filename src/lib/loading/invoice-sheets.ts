@@ -133,6 +133,8 @@ function sheetContainers(wb: Workbook): number | null {
 export function perContainerCharge(label: string): boolean {
   const kind = chargeKind(label);
   if (kind === "commission" || kind === "tax" || kind === "round") return false;
+  // CO charges are one certificate per shipment: fixed, whatever the containers (the user, 2026-12-19).
+  if (kind === "other" && /\bC\.?\s*O\.?\b|CERTIFICATE|ORIGIN/i.test(label)) return false;
   return !/ADVANCE|\bLESS\b|DISCOUNT|\bPAID\b|BALANCE|DEDUCT|REFUND|RECEIVED/i.test(label);
 }
 
@@ -573,6 +575,138 @@ function clearPackingLines(wb: Workbook): Workbook {
  */
 export const withoutPanelLines = (wb: Workbook): Workbook => withLooks(compactTable(syncInvoiceLines(clearPackingLines(wb)), "Performa"));
 
+/**
+ * The Packing List's weight under its quantity (the user, 2026-12-18): "Weight:" with Sheet1's total
+ * kg ("28,661.73 KGS"), one empty line between them; rows go in when the lines there are used.
+ */
+function withWeightLine(wb: Workbook, qtyRow: number, grandRow: number): Workbook {
+  let pl = sheetOf(wb, "Packing List")!;
+  const used = (r: number) => Boolean(vText(pl, `A${r}`).trim() || vText(pl, `B${r}`).trim() || pl.cells[`B${r}`]?.f);
+  let out = wb;
+  // A weight line right under the quantity (the panel's first way): it moves down one.
+  const old = rowOf(pl, /^Weight/i, qtyRow);
+  if (old === qtyRow + 1) {
+    const cells = { ...pl.cells };
+    for (const col of ["A", "B"]) cells[`${col}${old}`] = cells[`${col}${old}`]?.s ? { s: cells[`${col}${old}`]!.s } : {};
+    pl = { ...pl, cells };
+    out = { sheets: out.sheets.map((sh) => (sh.name === "Packing List" ? pl : sh)) };
+  }
+  const target = qtyRow + 2;
+  if (!/^Weight/i.test(vText(pl, `A${target}`))) {
+    const add = used(qtyRow + 1) ? 2 : used(target) ? 1 : 0;
+    if (add) {
+      out = shiftSheet(out, "Packing List", { axis: "r", at: add === 2 ? qtyRow + 1 : target, count: add });
+      pl = sheetOf(out, "Packing List")!;
+    }
+  }
+  const cells = { ...pl.cells };
+  const labelStyle = cells[`A${qtyRow}`]?.s;
+  const valueStyle = cells[`B${qtyRow}`]?.s;
+  for (const col of ["A", "B"]) if (cells[`${col}${qtyRow + 1}`]) cells[`${col}${qtyRow + 1}`] = cells[`${col}${qtyRow + 1}`].s ? { s: cells[`${col}${qtyRow + 1}`].s } : {};
+  cells[`A${target}`] = { v: "Weight:", ...(labelStyle ? { s: labelStyle } : {}) };
+  cells[`B${target}`] = { f: `=TEXT(Sheet1!E${grandRow},"#,##0.00")&" KGS"`, ...(valueStyle ? { s: valueStyle } : {}) };
+  return { sheets: out.sheets.map((sh) => (sh.name === "Packing List" ? { ...pl, cells } : sh)) };
+}
+
+/**
+ * No sums row under the Packing List's lines (the user, 2026-12-19: "remove it, the total shows
+ * below"): Quantity and Weight under the table give the pieces and the kg. The row of =SUM(...)
+ * cells (with "Total:" or nothing beside them) goes, as Excel's Delete Row.
+ */
+function withoutPackingSums(wb: Workbook): Workbook {
+  const pl = sheetOf(wb, "Packing List");
+  const t = pl ? tableRows(pl) : null;
+  if (!pl || !t) return wb;
+  const r = t.stop;
+  const sums = PL_COLS.some((c) => /^=\s*SUM\(/i.test(pl.cells[`${c}${r}`]?.f ?? ""));
+  const label = ["A", "B"].map((c) => vText(pl, `${c}${r}`).trim()).join(" ").trim();
+  if (!sums || (label && !/^Total\s*:?$/i.test(label))) return wb;
+  return shiftSheet(wb, "Packing List", { axis: "r", at: r, count: -1 });
+}
+
+/**
+ * One line over "E.&.O.E" across the page (the user, 2026-12-19: "why two dark lines, keep the
+ * lower one"): the rows under the quantity lose their borders; the row just above E.&.O.E has a
+ * thin bottom line from A to E, and E.&.O.E none of its own on top.
+ */
+function withOneEndLine(wb: Workbook): Workbook {
+  const pl = sheetOf(wb, "Packing List");
+  const e = pl ? rowOf(pl, /^E\.?\s*&\.?\s*O\.?\s*E/i) : null;
+  const q = pl ? rowOf(pl, /^Quantity/i) : null;
+  if (!pl || !e || !q || e <= q + 1) return wb;
+  const cells = { ...pl.cells };
+  const restyle = (a: string, change: (s: CellStyle) => CellStyle) => {
+    const c = cells[a];
+    const s = change({ ...(c?.s ?? {}) });
+    cells[a] = { ...(c ?? {}), s };
+  };
+  for (let r = q; r < e; r++)
+    for (const col of ["A", "B", "C", "D", "E"])
+      restyle(`${col}${r}`, (s) => {
+        delete s.bt;
+        if (r === e - 1) s.bb = "thin";
+        else delete s.bb;
+        return s;
+      });
+  for (const col of ["A", "B", "C", "D", "E"]) if (cells[`${col}${e}`]?.s?.bt) restyle(`${col}${e}`, (s) => (delete s.bt, s));
+  return { sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? { ...pl, cells } : sh)) };
+}
+
+/**
+ * One empty line between the details (Shipped Per's two lines) and the table heading on the
+ * Performa, the INVOICE and the Packing List (the user, 2026-12-19): a row goes in over the heading
+ * when the row above it is used.
+ */
+export function withGapAboveTable(wb: Workbook): Workbook {
+  let out = wb;
+  for (const name of ["Performa", "INVOICE", "Packing List"]) {
+    const sh = sheetOf(out, name);
+    const t = sh ? tableRows(sh) : null;
+    if (!sh || !t || t.hr < 3) continue;
+    const r = t.hr - 1;
+    const used = ["A", "B", "C", "D", "E"].some((c) => sh.cells[`${c}${r}`]?.f || String(sh.cells[`${c}${r}`]?.v ?? "").trim());
+    if (used) out = shiftSheet(out, name, { axis: "r", at: t.hr, count: 1 });
+  }
+  return out;
+}
+
+/**
+ * The Performa's Quantity and USD Amount under its table (the user, 2026-12-19): this loading's
+ * pieces from Sheet1 ("9900 PCS") and ACT INV's USD amount, when empty or the file's own words.
+ * "Total Value in USD" (the user, 2026-12-25: "the value doesn't come here"; it was "$ -" over an
+ * empty table): the lines typed on the Performa added up, or while there are none ACT INV's USD amount.
+ */
+function withPerformaTotals(wb: Workbook, grandRow: number): Workbook {
+  const perf = sheetOf(wb, "Performa");
+  const act = sheetOf(wb, ACT);
+  if (!perf || !act) return wb;
+  const cells = { ...perf.cells };
+  let changed = false;
+  const fill = (re: RegExp, f: string) => {
+    const r = rowOf(perf, re);
+    if (!r) return;
+    const c = cells[`B${r}`];
+    const own = !c || (!c.f && !String(c.v ?? "").trim()) || /^=\s*TEXT\(\s*(?:ROUND\(E|Sheet1!D)/i.test(c.f ?? "");
+    if (!own || c?.f === f) return;
+    cells[`B${r}`] = { f, s: c?.s ?? { font: "Century Gothic", size: 10, b: true } };
+    changed = true;
+  };
+  fill(/^Quantity/i, `=TEXT(Sheet1!D${grandRow},"0")&" PCS"`);
+  const usd = usdAmountCell(act);
+  if (usd) fill(/^USD\s*Amount/i, `='${ACT}'!${usd}`);
+  const stop = tableRows(perf)?.stop;
+  const sum = stop ? cells[`E${stop}`]?.f?.match(/^=\s*(SUM\([A-Z]+\d+:[A-Z]+\d+\))\s*$/i)?.[1] : null;
+  // Only an amount in the panel's words ("45646 ONLY."): any other text can't be a number.
+  const words = usd ? act.cells[usd] : undefined;
+  const readable = words?.f ? /^=\s*TEXT\(.*&\s*" ONLY\."\s*$/i.test(words.f) : /^\s*[\d,]+\s*ONLY\.?\s*$/.test(String(words?.v ?? ""));
+  if (stop && sum && readable && /USD/i.test(vText(perf, `B${stop}`))) {
+    const amount = `("0"&SUBSTITUTE(SUBSTITUTE(SUBSTITUTE('${ACT}'!${usd},".",""),"ONLY",""),",",""))*1`;
+    cells[`E${stop}`] = { ...cells[`E${stop}`], f: `=IF(${sum}=0,${amount},${sum})` };
+    changed = true;
+  }
+  return changed ? { sheets: wb.sheets.map((sh) => (sh.name === "Performa" ? { ...perf, cells } : sh)) } : wb;
+}
+
 /** A free row of the table: nothing in B..H but the template's blank amount. */
 const isFreeRow = (sheet: WbSheet, r: number) =>
   PL_COLS.every((col) => {
@@ -600,8 +734,9 @@ function writeTableLines(wb0: Workbook, name: string, lines: TableLine[]): Workb
     return out;
   };
   let free = freeRows(sheet0, t);
-  if (free.length < lines.length) {
-    wb = shiftSheet(wb, name, { axis: "r", at: t.stop - 1, count: lines.length - free.length });
+  // One empty line between the last line and the total (the user, 2026-12-19): one free row more.
+  if (free.length < lines.length + 1) {
+    wb = shiftSheet(wb, name, { axis: "r", at: t.stop - 1, count: lines.length + 1 - free.length });
     sheet0 = sheetOf(wb, name)!;
     t = tableRows(sheet0);
     if (!t) return wb0;
@@ -646,9 +781,13 @@ export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers"
   const layout = sheet1Layout(doc);
   const qtyRow = rowOf(sheet, /^Quantity/i, t?.stop ?? 1);
   const q = qtyRow ? sheet.cells[`B${qtyRow}`] : undefined;
-  const oldPcs = q?.f ? /^=\s*TEXT\(\s*(?:SUM\(.*|Sheet1!D\d+\s*,.*)PCS ONLY\./i.test(q.f) : /^\s*\d[\d,]*\s*PCS/i.test(vText(sheet, `B${qtyRow}`));
-  if (qtyRow && oldPcs && doc.items.some((i) => i.description.trim())) put(sheet, `B${qtyRow}`, { f: `=TEXT(Sheet1!D${layout.grandRow},"0")&"PCS ONLY."` });
-  const out: Workbook = { sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) };
+  const oldPcs = q?.f ? /^=\s*TEXT\(\s*(?:SUM\(.*|Sheet1!D\d+\s*,.*)PCS(?: ONLY\.)?"\s*$/i.test(q.f) : /^\s*\d[\d,]*\s*PCS/i.test(vText(sheet, `B${qtyRow}`));
+  const hasItems = doc.items.some((i) => i.description.trim());
+  // Empty too (the user, 2026-12-18: "the total quantity does not come").
+  const qtyEmpty = qtyRow != null && !q?.f && !vText(sheet, `B${qtyRow}`).trim();
+  if (qtyRow && (oldPcs || qtyEmpty) && hasItems) put(sheet, `B${qtyRow}`, { f: `=TEXT(Sheet1!D${layout.grandRow},"0")&" PCS"` });
+  let out: Workbook = { sheets: wb.sheets.map((sh) => (sh.name === "Packing List" ? sheet : sh)) };
+  if (qtyRow && hasItems) out = withWeightLine(out, qtyRow, layout.grandRow);
   if (!t) return out;
 
   const kgCol = headCol(sheet, t.hr, /KG/i);
@@ -660,15 +799,17 @@ export function syncPackingList(wb: Workbook, doc: Pick<LoadingDoc, "containers"
   const blocks = packingBlocks(layout);
   const many = blocks.length > 1;
   const lines: TableLine[] = [];
-  for (const b of blocks) {
+  blocks.forEach((b, i) => {
+    // One empty line between two containers (the user, 2026-12-19).
+    if (i > 0) lines.push({ cells: {} });
     if (many) lines.push({ cells: { B: { f: `=""&Sheet1!A${b.dateRow}` } }, bold: true });
     for (const l of b.lines) {
       const cells: TableLine["cells"] = { B: { f: `=Sheet1!A${l.rows[0]}` }, [pcsCol]: { f: sumOf("D", l.rows) } };
       if (kgCol && kgCol !== pcsCol) cells[kgCol] = { f: sumOf("E", l.rows) };
       lines.push({ cells });
     }
-  }
-  return writeTableLines(out, "Packing List", lines);
+  });
+  return withOneEndLine(withoutPackingSums(writeTableLines(out, "Packing List", lines)));
 }
 
 /** The INVOICE unit price the panel writes: the final RMB price in USD, =ROUND(12.5/6.8,4). */
@@ -851,6 +992,40 @@ export function withConsigneeLook(wb: Workbook): Workbook {
   return changed ? { sheets } : wb;
 }
 
+const labelWords = (t: string) => t.toUpperCase().replace(/[^A-Z]+/g, " ").trim();
+
+/**
+ * The Performa's details filled as the other sheets have them (the user, 2026-12-18: "in the
+ * Performa all the details come"): beside each label (Invoice No:, Payment Term:, Terms:, Shipped
+ * Per: ...) ACT INV's value of the same label by formula, as the INVOICE takes them; Delivery: is the
+ * shipping (ACT INV's Shipped Per, both lines). Date: is Sheet1's date (withHeaderDate); a value
+ * that is already a formula stays.
+ */
+export function withPerformaDetails(wb: Workbook): Workbook {
+  const act = sheetOf(wb, ACT);
+  const perf = sheetOf(wb, "Performa");
+  if (!act || !perf) return wb;
+  const actRow = new Map<string, number>();
+  for (let r = 6; r <= 14; r++) {
+    const l = labelWords(vText(act, `C${r}`));
+    if (l && !actRow.has(l)) actRow.set(l, r);
+  }
+  let cells: Record<string, WbCell> | null = null;
+  for (let r = 6; r <= 14; r++) {
+    const l = labelWords(vText(perf, `C${r}`));
+    if (!l || l === "DATE" || perf.cells[`D${r}`]?.f) continue;
+    let f: string | null = null;
+    if (l === "DELIVERY") {
+      const sp = actRow.get("SHIPPED PER");
+      if (sp) f = `=TRIM('${ACT}'!D${sp}&" "&'${ACT}'!D${sp + 1})`;
+    } else if (actRow.has(l)) f = `='${ACT}'!D${actRow.get(l)}`;
+    if (!f) continue;
+    cells ??= { ...perf.cells };
+    cells[`D${r}`] = { f, s: perf.cells[`D${r}`]?.s ?? act.cells[`D${actRow.get(l) ?? r}`]?.s ?? { font: "Century Gothic", size: 9, b: true, h: "left" } };
+  }
+  return cells ? { sheets: wb.sheets.map((sh) => (sh.name === "Performa" ? { ...perf, cells: cells! } : sh)) } : wb;
+}
+
 /** The font most of these cells have, or null. */
 function mostFont(cells: (WbCell | undefined)[]): string | null {
   const tally = new Map<string, number>();
@@ -920,22 +1095,111 @@ export function withoutDollarOnRmb(wb: Workbook): Workbook {
 }
 
 /** How the sheets look, as the user wants them: the labels one size, no "$" on an RMB total. */
-const withLooks = (wb: Workbook): Workbook => withoutDollarOnRmb(withEvenLabels(withActFonts(withConsigneeLook(wb))));
+/** Cells cleared to undefined taken out: shiftSheet moves every cell there is. */
+const withoutHoles = (wb: Workbook): Workbook => ({ ...wb, sheets: wb.sheets.map((s) => (Object.values(s.cells).includes(undefined as never) ? { ...s, cells: Object.fromEntries(Object.entries(s.cells).filter(([, c]) => c)) } : s)) });
+/** Empty lines between ACT INV's last charge and its total (the user, 2026-12-25: "just the 5-6 line gap"). */
+const ACT_GAP = 5;
+/** ACT INV with at most ACT_GAP empty lines above its total; the rest go as Excel's Delete Row does. */
+export function compactAct(wb: Workbook): Workbook {
+  const act = sheetOf(wb, ACT);
+  const total = act ? totalRowOf(act) : null;
+  if (!act || !total) return wb;
+  const filled = Object.entries(act.cells).flatMap(([a, c]) => {
+    const r = Number(a.replace(/^[A-Z]+/, ""));
+    return r < total && ((c?.f != null && !BLANK_AMT.test(c.f)) || (c?.v != null && String(c.v).trim() !== "")) ? [r] : [];
+  });
+  // Never above row 17: the goods line and the first charge under it.
+  const first = Math.max(17, ...filled) + 1 + ACT_GAP;
+  return total > first ? shiftSheet(withoutHoles(wb), ACT, { axis: "r", at: first, count: first - total }) : wb;
+}
+
+const withLooks = (wb: Workbook): Workbook => compactAct(withoutDollarOnRmb(withEvenLabels(withActFonts(withConsigneeLook(withPerformaDetails(wb))))));
 
 /**
  * The Packing List and the INVOICE after Sheet1, the containers, the rate or the prices changed:
  * their lines from Sheet1 (the INVOICE's at the final prices, from the client's quotations and
  * previous loadings in `refs`).
  */
+/**
+ * Every "Date:" of the invoice sheets shows the date of Sheet1's date line (the user, 2026-12-18:
+ * "the header date in all the date fields"): the value beside each "Date:" label, unless it is a
+ * formula (INVOICE / Packing List take ACT INV's).
+ */
+export function withHeaderDate(wb: Workbook, date: string | null | undefined): Workbook {
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return wb;
+  let changed = false;
+  const sheets = wb.sheets.map((sh) => {
+    if (!(INVOICE_SHEETS as readonly string[]).includes(sh.name)) return sh;
+    let cells: Record<string, WbCell> | null = null;
+    for (let r = 5; r <= 13; r++)
+      for (const [lc, vc] of [["A", "B"], ["C", "D"]]) {
+        if (!/^\s*Date\s*:?\s*$/i.test(vText(sh, `${lc}${r}`))) continue;
+        const c = sh.cells[`${vc}${r}`];
+        if (c?.f || c?.v === date) continue;
+        cells ??= { ...sh.cells };
+        cells[`${vc}${r}`] = { ...(c ?? {}), v: date, s: c?.s ?? { font: "Century Gothic", size: 9, b: true, h: "left", fmt: "d-mmm-yy" } };
+      }
+    if (!cells) return sh;
+    changed = true;
+    return { ...sh, cells };
+  });
+  return changed ? { sheets } : wb;
+}
+
+/**
+ * The C.O's details (the user, 2026-12-19: "in the C.O the details we have"): beside its labels in
+ * column A, the consignee (name, then the address lines under it), invoice no. and B/L no. from ACT
+ * INV by formula, the container numbers and the products of this loading. A value already a formula
+ * stays; Date: comes from withHeaderDate.
+ */
+export function withCoDetails(wb: Workbook, doc: Pick<LoadingDoc, "containers"> & { description?: string }): Workbook {
+  const co = sheetOf(wb, "C.O");
+  if (!co || !sheetOf(wb, ACT)) return wb;
+  const cells = { ...co.cells };
+  let changed = false;
+  const set = (a: string, cell: { v?: string | null; f?: string }) => {
+    if (cells[a]?.f || (cell.f != null ? cells[a]?.f === cell.f : cells[a]?.v === cell.v)) return;
+    const s0 = cells[a]?.s ?? { font: "Century Gothic", size: 10, h: "left" };
+    cells[a] = { ...(cell.f != null ? { f: cell.f } : { v: cell.v ?? null }), s: s0 };
+    changed = true;
+  };
+  const containers = doc.containers.map((c) => c.number.trim()).filter(Boolean).join(", ");
+  for (let r = 5; r <= 20; r++) {
+    const l = labelWords(vText(co, `A${r}`));
+    if (l === "CONSIGNEE") {
+      set(`B${r}`, { f: `='${ACT}'!A8` });
+      set(`B${r + 1}`, { f: `='${ACT}'!A9` });
+      set(`B${r + 2}`, { f: `='${ACT}'!A10` });
+      // The name dark, the address light and small, as on the other sheets (the user, 2026-12-19).
+      const looks: [string, CellStyle][] = [
+        [`B${r}`, { ...NAME_LOOK, b: true, h: "left" }],
+        [`B${r + 1}`, { ...ADDRESS_LOOK, h: "left" }],
+        [`B${r + 2}`, { ...ADDRESS_LOOK, h: "left" }],
+      ];
+      for (const [a2, look] of looks) {
+        const c = cells[a2];
+        if (c && JSON.stringify(c.s) !== JSON.stringify(look)) {
+          cells[a2] = { ...c, s: look };
+          changed = true;
+        }
+      }
+    } else if (l === "INVOICE NO") set(`B${r}`, { f: `='${ACT}'!D8` });
+    else if (l === "B L NO") set(`B${r}`, { f: `='${ACT}'!D9` });
+    else if (l === "CONTAINER NO" && containers) set(`B${r}`, { v: containers });
+    else if (l === "PRODUCTS" && doc.description?.trim()) set(`B${r}`, { v: doc.description.trim() });
+  }
+  return changed ? { sheets: wb.sheets.map((sh) => (sh.name === "C.O" ? { ...co, cells } : sh)) } : wb;
+}
+
 export function syncSheetLines(
   wb: Workbook,
-  doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "usd_rate"> & { increase_pct?: number | null; line_pct?: Readonly<Record<string, number>> },
+  doc: Pick<LoadingDoc, "containers" | "items" | "loading_date" | "usd_rate"> & { description?: string; increase_pct?: number | null; line_pct?: Readonly<Record<string, number>> },
   refs?: PriceRefs,
 ): Workbook {
-  const pl = syncPackingList(wb, doc);
+  const pl = syncPackingList(withGapAboveTable(withCoDetails(withHeaderDate(wb, doc.containers.find((c) => /^\d{4}-\d{2}-\d{2}$/.test(c.date))?.date ?? doc.loading_date), doc)), doc);
   const { lines } = invoiceLines(sheet1Layout(doc), refs, doc.increase_pct ?? null, doc.line_pct ?? {});
   // The Performa's table 7 rows too (2026-12-10), as the INVOICE's and the Packing List's.
-  return withLooks(compactTable(syncInvoiceLines(pl, { lines }), "Performa"));
+  return withLooks(compactTable(withPerformaTotals(syncInvoiceLines(pl, { lines }), sheet1Layout(doc).grandRow), "Performa"));
 }
 
 /**
@@ -1149,7 +1413,7 @@ export function growTableSheet(wb: Workbook, sheetName: string, changes: Record<
 export type { WbCell };
 
 /** The sheets that carry the shipping company's letterhead (the user, 2026-12-18: "the first 4"; Sheet1 and the C.O not). */
-export const LETTERHEAD_SHEETS = ["Performa", "ACT INV", "INVOICE", "Packing List"] as const;
+export const LETTERHEAD_SHEETS = ["Performa", "ACT INV", "INVOICE", "Packing List", "C.O"] as const;
 const oneSpace = (s: string) => s.replace(/\s+/g, " ").trim();
 
 /**

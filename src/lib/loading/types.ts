@@ -23,6 +23,11 @@ export type LoadingItem = {
   /** Amount / total kg typed over the calculation (old files: pipes sold per ton). */
   amount?: number | null;
   total_kg?: number | null;
+  /**
+   * The price the uploaded file gave (the LIST price, 2026-12-18): Sheet1's RMB/PCS shows the final
+   * price worked out from it (invoice-lines.ts withFinalPrices); this keeps the list to work from.
+   */
+  list_price?: number | null;
   /** The supplier's price from the China loading file (not printed for the client). */
   china_price?: number | null;
   /** The China sheet's item no. (K2, H5 ...), kept to match the China file again. */
@@ -52,6 +57,8 @@ export type LoadingContainer = {
   side?: SideCell[];
   /** The file's widths of the columns right of LENGTH (H, I, J ...), kept on the first container. */
   side_widths?: number[];
+  /** Sheet1's columns the user made wider or narrower (column 0 = A -> Excel width), kept on the first container. */
+  col_widths?: Record<string, number>;
 };
 
 /**

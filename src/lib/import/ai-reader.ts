@@ -1,28 +1,21 @@
 import "server-only";
-import { z } from "zod";
 import type { PickerItem } from "@/lib/inventory/types";
-import { AI_MODELS, AI_RESPONSE_SCHEMA, buildCatalog, isFlash, resolveRequests, systemInstruction, textRequests } from "./ai-prompt";
+import { copyPages } from "./ai-copy";
+import { AI_MODELS, AI_RESPONSE_SCHEMA, buildCatalog, resolveRequests, systemInstruction, textRequests } from "./ai-prompt";
 import { aiAnswerSchema, resolveRows, toImportRows, type AiLine } from "./ai-rows";
-import { geminiTurn, retryAfterMs, waitFor } from "./gemini-limit";
-import { excelRows, extractCandidates, IMPORT_MAX_ROWS, type ImportKind } from "./extract";
+import { excelRows, extractCandidates, IMPORT_MAX_ROWS, type Extracted, type ImportKind } from "./extract";
+import { geminiJson, type GeminiLane, type GeminiPart } from "./gemini";
 import { matchCandidates, type ImportRow } from "./match";
 import type { ImportCandidate } from "./parse-lines";
+import { alignRows, settleRows } from "./two-reads";
 
-const endpoint = (model: string) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-/**
- * The models asked in turn when Google is busy (5xx), a model is over its quota (429), hangs, or the
- * connection drops: the user's order (AI_MODELS: 3.8 Flash, 3.6 Flash, 3.5 Flash Lite, 3.1 Flash
- * Lite), then the Lite ones again. Two busy answers in a row used to drop a photo to OCR (minutes,
- * and a poorer read); on 2026-12-08 the Flash models were busy every time.
- */
-const ASK_MODELS = [...AI_MODELS, ...AI_MODELS.filter((m) => !isFlash(m))];
-/** A try of a Flash model that hangs this long goes to the next model (a busy one hangs, up to 45 s and more). */
-const FLASH_TRY_MS = 20_000;
 /**
  * The whole AI read, retries included; after that the standard reader takes over. Text and tables
  * get longer (the standard reader is instant for them); a PDF or photo leaves time for OCR.
  */
 const TIMEOUT_MS = { text: 95_000, scan: 75_000 };
+/** When the file's own lines are read, how long the second reading of it is waited for. */
+const SECOND_WAIT_MS = 35_000;
 // Two parts at a time: the free tier allows 15 requests a minute (see gemini-limit.ts).
 const PARALLEL_REQUESTS = 2;
 const MAX_LINES = 1_000;
@@ -33,36 +26,31 @@ const MAX_PROMPT_CHARS = 2_000_000;
 const MAX_IMAGE_SIDE = 3_000;
 /** Pictures Gemini reads as they are; others (BMP, GIF, TIFF) are sent as PNG. */
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]);
-
-type Part = { text: string } | { inlineData: { mimeType: string; data: string } };
-/** `ai`: the AI took part (false: the standard reader's lines, with no AI answer needed or to be had). */
-type AiRead = { rows: ImportRow[]; text: string; note?: string; ai: boolean };
-
 /**
- * The standard reader's lines of a document with text, matched to the inventory; null for a
- * picture or a scanned PDF (no text to read exactly), or when it finds no item lines.
+ * A scan is read twice, by other models (the user's, in their order): one copies its cells for the
+ * reader's own rules, the other names the items asked for. Each goes on with its Lite model when its
+ * Flash model is busy or hangs.
  */
-async function standardRead(buf: Buffer, kind: ImportKind, inventory: PickerItem[]) {
+const COPY_MODELS = [AI_MODELS[0], AI_MODELS[2]];
+const READ_MODELS = [AI_MODELS[1], AI_MODELS[3]];
+
+/** What the reading came to, for the import window: `ok` = something in the file (or a second reading) proves it. */
+export type ReadCheck = { ok: boolean; text: string };
+/** `ai`: the AI took part (false: the standard reader's lines, with no AI answer needed or to be had). */
+export type ImportRead = { rows: ImportRow[]; text: string; note?: string; ai: boolean; check?: ReadCheck };
+
+type Own = Extracted & { rows: ImportRow[] };
+
+/** The reader's own lines of a file (its text; a picture's cells as copied), matched to the inventory; null when it finds none. */
+async function ownRead(buf: Buffer, kind: ImportKind, inventory: PickerItem[], copy: (pages: number[], count: number) => Promise<string[][][] | null>): Promise<Own | null> {
   const judge = (c: ImportCandidate[]) => matchCandidates(c, inventory).reduce((s, r) => s + (r.status === "matched" ? 2 : r.status === "check" ? 1 : 0), 0);
-  const read = await extractCandidates(buf, kind, judge, { ocr: false });
+  const read = await extractCandidates(buf, kind, judge, { ocr: false, copy });
   if (read.ocr || !read.candidates.length) return null;
-  return { rows: matchCandidates(read.candidates, inventory), text: read.text, ...(read.note ? { note: read.note } : {}) };
+  return { ...read, rows: matchCandidates(read.candidates, inventory) };
 }
 
 /** A line as the AI is given it: the item as written, then its length and the customer's note. */
 const describeRow = (r: ImportRow) => [r.text, r.length ? `length: ${r.length}` : "", r.note ? `note: ${r.note}` : ""].filter(Boolean).join(" | ");
-
-const envelopeSchema = z.object({
-  candidates: z
-    .array(
-      z.object({
-        finishReason: z.string().optional(),
-        content: z.object({ parts: z.array(z.object({ text: z.string().optional(), thought: z.boolean().optional() })).optional() }).optional(),
-      }),
-    )
-    .optional(),
-  promptFeedback: z.object({ blockReason: z.string().optional() }).optional(),
-});
 
 const cleanLines = (lines: string[]) =>
   lines
@@ -70,16 +58,8 @@ const cleanLines = (lines: string[]) =>
     .filter((l) => /[a-z0-9]/i.test(l.replace(/\|/g, "")))
     .slice(0, MAX_LINES);
 
-/** The document as requests to the AI (text is split into parts; a PDF or picture goes whole), and its text when it has one. */
-async function documentRequests(buf: Buffer, kind: ImportKind, mime: string): Promise<{ requests: Part[][]; text: string }> {
-  if (kind === "excel") {
-    const lines = cleanLines((await excelRows(buf)).map((r) => r.map((c) => c.trim()).join(" | ")));
-    return { requests: textRequests(lines).map((t) => [{ text: t }]), text: lines.join("\n") };
-  }
-  if (kind === "text" || kind === "csv") {
-    const lines = cleanLines(buf.toString("utf8").split(/\r?\n/));
-    return { requests: textRequests(lines).map((t) => [{ text: t }]), text: lines.join("\n") };
-  }
+/** A PDF or picture as the AI takes it. */
+async function filePart(buf: Buffer, kind: ImportKind, mime: string): Promise<GeminiPart> {
   let type = kind === "pdf" ? "application/pdf" : mime;
   let data = buf;
   if (kind === "image" && !IMAGE_TYPES.has(type)) {
@@ -87,67 +67,14 @@ async function documentRequests(buf: Buffer, kind: ImportKind, mime: string): Pr
     data = await sharp(buf).resize({ width: MAX_IMAGE_SIDE, height: MAX_IMAGE_SIDE, fit: "inside", withoutEnlargement: true }).png().toBuffer();
     type = "image/png";
   }
-  return { requests: [[{ text: "The customer's document is attached." }, { inlineData: { mimeType: type, data: data.toString("base64") } }]], text: "" };
+  return { inlineData: { mimeType: type, data: data.toString("base64") } };
 }
 
-/**
- * One request to Gemini, in its turn under the free tier's per-minute limit; once more after the
- * wait Google asks for when the limit is hit (429), and the next model of ASK_MODELS when it is
- * busy or the network drops.
- */
-async function ask(key: string, system: string, parts: Part[], signal: AbortSignal): Promise<AiLine[]> {
-  const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: system }] },
-    contents: [{ role: "user", parts }],
-    generationConfig: {
-      responseMimeType: "application/json",
-      responseJsonSchema: AI_RESPONSE_SCHEMA,
-      // "low" gave different verdicts for the same line from run to run; "medium" was steady.
-      thinkingConfig: { thinkingLevel: "medium" },
-      maxOutputTokens: 32_768,
-    },
-  });
-  let waited429 = false;
-  for (let k = 0; ; ) {
-    const model = ASK_MODELS[k];
-    const next = k + 1 < ASK_MODELS.length && !signal.aborted ? ASK_MODELS[k + 1] : null;
-    let res: Response;
-    try {
-      await geminiTurn(signal);
-      const trySignal = isFlash(model) && next ? AbortSignal.any([signal, AbortSignal.timeout(FLASH_TRY_MS)]) : signal;
-      res = await fetch(endpoint(model), { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body, signal: trySignal });
-    } catch (e) {
-      if (next && !signal.aborted) {
-        console.warn(`import: AI ${model}: ${e instanceof Error && e.name === "TimeoutError" ? `no answer in ${FLASH_TRY_MS / 1000} s` : "no connection"}, trying ${next}`);
-        k++;
-        await waitFor(next === model ? 800 : 0, signal);
-        continue;
-      }
-      throw e;
-    }
-    if (res.status === 429 && !next && !waited429 && !signal.aborted) {
-      waited429 = true;
-      await waitFor(await retryAfterMs(res), signal);
-      continue;
-    }
-    if ((res.status >= 500 || res.status === 429) && next) {
-      await res.body?.cancel().catch(() => undefined);
-      console.warn(`import: AI ${model}: HTTP ${res.status}, trying ${next}`);
-      k++;
-      // Another model at once; the same one again after a moment.
-      await waitFor(next === model ? 1_500 : 0, signal);
-      continue;
-    }
-    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const reply = envelopeSchema.parse(await res.json());
-    const candidate = reply.candidates?.[0];
-    if (candidate?.finishReason !== "STOP") throw new Error(`Gemini gave no full answer (${candidate?.finishReason ?? reply.promptFeedback?.blockReason ?? "empty"})`);
-    const json = (candidate.content?.parts ?? [])
-      .filter((p) => !p.thought)
-      .map((p) => p.text ?? "")
-      .join("");
-    return aiAnswerSchema.parse(JSON.parse(json)).lines;
-  }
+/** The document as requests to the AI: text is split into parts, a PDF or picture goes whole. */
+async function documentRequests(buf: Buffer, kind: ImportKind, file: () => Promise<GeminiPart>): Promise<GeminiPart[][]> {
+  if (kind === "pdf" || kind === "image") return [[{ text: "The customer's document is attached." }, await file()]];
+  const lines = kind === "excel" ? (await excelRows(buf)).map((r) => r.map((c) => c.trim()).join(" | ")) : buf.toString("utf8").split(/\r?\n/);
+  return textRequests(cleanLines(lines)).map((t) => [{ text: t }]);
 }
 
 /**
@@ -177,51 +104,116 @@ async function inParallel<T, R>(items: T[], limit: number, signal: AbortSignal, 
   return out;
 }
 
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300);
+const count = (n: number) => n.toLocaleString("en-US");
+
 /**
- * Reads an enquiry with the AI (Gemini) and matches it to the inventory. Returns null when the
- * AI is not set up, fails or finds nothing: the standard reader then reads the file as before.
+ * What a reading came to: the file's own total against the quantities, else whether two readings
+ * agree. Nothing to say about a file whose table is known and that has no total. `differs`: the lines
+ * two readings differ on (null: it was read once).
  */
-export async function readWithAi(buf: Buffer, kind: ImportKind, mime: string, inventory: PickerItem[]): Promise<AiRead | null> {
-  const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key || !inventory.length) return null;
+export function readCheck(read: Pick<Extracted, "sum" | "sure" | "copied"> & { rows: ImportRow[] }, differs: number | null): ReadCheck | undefined {
+  const pieces = read.rows.reduce((n, r) => n + (r.qty ?? 0), 0);
+  const sum = read.sum && read.sum.file !== read.sum.read && read.sum.file === pieces ? { file: pieces, read: pieces } : read.sum;
+  if (sum && sum.file === sum.read) return { ok: true, text: `The quantities add up to the file's own total: ${count(sum.file)} pcs.` };
+  if (sum) {
+    const again = differs === 0 ? " Two readings agree on every line, so the total in the file may be wrong." : " Check the quantities: one may be wrong, or a line missing.";
+    return { ok: false, text: `The quantities read add up to ${count(sum.read)} pcs, but the file's own total says ${count(sum.file)}.${again}` };
+  }
+  if (differs === 0) return { ok: true, text: "Read twice: both readings are the same." };
+  if (differs) return { ok: false, text: `Read twice: ${differs === 1 ? "1 line differs" : `${differs} lines differ`} between the two readings, shown in red with both values.` };
+  if (read.copied) return { ok: false, text: "This is a picture, read only once: compare the quantities with it." };
+  return read.sure ? undefined : { ok: false, text: "The file has no table with clear headings: compare the lines with it." };
+}
+
+/**
+ * Reads an enquiry and matches it to the inventory, the AI (Gemini) helping. Null when the AI is not
+ * set up, or nothing could be read with it: the caller then reads the file without it.
+ *
+ * - A file with text and a table the reader knows: its own lines, exact; the AI only matches the
+ *   items it could not match for sure. It can't change what the customer wrote.
+ * - A scan or a photo: the AI copies its cells for the same reader, and another model reads it on its
+ *   own; what the two differ on is red (two-reads.ts).
+ * - A file whose table isn't clear, or whose quantities don't add up to its own total: read a second
+ *   time by the AI as a whole, and settled the same way.
+ */
+export async function readWithAi(buf: Buffer, kind: ImportKind, mime: string, inventory: PickerItem[]): Promise<ImportRead | null> {
+  if (!process.env.GEMINI_API_KEY?.trim() || !inventory.length) return null;
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const catalog = buildCatalog(inventory);
     const system = systemInstruction(catalog);
     if (system.length > MAX_PROMPT_CHARS) return null;
+    const timeout = kind === "pdf" || kind === "image" ? TIMEOUT_MS.scan : TIMEOUT_MS.text;
+    const ask = async (parts: GeminiPart[], signal: AbortSignal, models: string[] = []): Promise<AiLine[]> =>
+      // "low" gave different verdicts for the same line from run to run; "medium" was steady.
+      aiAnswerSchema.parse(await geminiJson(system, parts, AI_RESPONSE_SCHEMA, timeout, "medium", undefined, { models, signal })).lines;
 
-    // A document with text (Excel, CSV, text, a PDF with a text layer): the standard reader reads
-    // every line exactly as written, and the AI only matches the lines it could not match for sure.
-    // The AI can't change what the customer wrote, and far fewer requests are sent.
-    if (kind !== "image") {
-      const std = await standardRead(buf, kind, inventory);
-      if (std) {
-        const reds = std.rows.flatMap((r, i) => (r.status === "matched" ? [] : [i]));
-        if (!reds.length) return { ...std, ai: false };
+    let attached: Promise<GeminiPart> | null = null;
+    const file = () => (attached ??= filePart(buf, kind, mime));
+    /** The AI's own reading of the whole document, asked for once; null when it fails. */
+    let second: Promise<AiLine[] | null> | null = null;
+    const readWhole = (lane: GeminiLane = { models: [] }) =>
+      (second ??= documentRequests(buf, kind, file)
+        .then((requests) => inParallel(requests, PARALLEL_REQUESTS, stop.signal, (parts, signal) => ask(parts, signal, lane.models)))
+        .then((parts) => parts.flat().slice(0, IMPORT_MAX_ROWS + 1))
+        .catch((e) => {
+          if (!stop.signal.aborted) console.error("import: the AI could not read the document:", message(e));
+          return null;
+        }));
+
+    const own = await ownRead(buf, kind, inventory, async (pages, all) => {
+      // A picture: both readings at once, side by side.
+      void readWhole({ models: READ_MODELS });
+      return copyPages(await file(), pages, all, { models: COPY_MODELS, signal: stop.signal }, timeout);
+    }).catch((e) => {
+      console.error("import: the file could not be read as text:", message(e));
+      return null;
+    });
+
+    const adds = own?.sum && own.sum.file === own.sum.read;
+    const clear = own && own.sure && !own.missed?.length && (!own.sum || adds) && (!own.copied || adds);
+    if (own && clear) {
+      const reds = own.rows.flatMap((r, i) => (r.status === "matched" ? [] : [i]));
+      const done = (rows: ImportRow[], ai: boolean): ImportRead => ({ rows, text: own.text, note: own.note, ai, check: readCheck({ ...own, rows }, null) });
+      if (!reds.length) return done(own.rows, Boolean(own.copied));
+      if (!own.copied) {
         try {
-          const requests = resolveRequests(reds.map((i) => `${i + 1}: ${describeRow(std.rows[i])}`)).map((t) => [{ text: t }]);
-          const answers = (await inParallel(requests, PARALLEL_REQUESTS, AbortSignal.timeout(TIMEOUT_MS.text), (parts, s) => ask(key, system, parts, s))).flat();
-          return { ...std, rows: resolveRows(std.rows, answers, catalog), ai: true };
+          const requests = resolveRequests(reds.map((i) => `${i + 1}: ${describeRow(own.rows[i])}`)).map((t): GeminiPart[] => [{ text: t }]);
+          const answers = (await inParallel(requests, PARALLEL_REQUESTS, stop.signal, (parts, signal) => ask(parts, signal))).flat();
+          return done(resolveRows(own.rows, answers, catalog), true);
         } catch (e) {
-          console.error("import: AI matching failed, the standard reader's lines are used:", (e instanceof Error ? e.message : String(e)).slice(0, 300));
-          return { ...std, ai: false };
+          console.error("import: AI matching failed, the standard reader's lines are used:", message(e));
+          return done(own.rows, false);
         }
       }
     }
 
-    const doc = await documentRequests(buf, kind, mime);
-    if (!doc.requests.length) return null;
-    const signal = AbortSignal.timeout(kind === "pdf" || kind === "image" ? TIMEOUT_MS.scan : TIMEOUT_MS.text);
-    const lines = (await inParallel(doc.requests, PARALLEL_REQUESTS, signal, (parts, s) => ask(key, system, parts, s))).flat();
-    if (!lines.length) return null;
-    const kept = lines.slice(0, IMPORT_MAX_ROWS);
-    return {
-      ai: true,
-      rows: toImportRows(kept, catalog),
-      text: doc.text || kept.map((l) => (l.qty != null ? `${l.source}  ${l.qty}` : l.source)).join("\n"),
-      note: lines.length > kept.length ? `Only the first ${IMPORT_MAX_ROWS} items were read.` : undefined,
-    };
+    // The second reading: waited for as long as it takes when it is the only one.
+    const waited = own ? new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), SECOND_WAIT_MS))) : null;
+    const answer = (await (waited ? Promise.race([readWhole(), waited]) : readWhole())) ?? [];
+    const kept = answer.slice(0, IMPORT_MAX_ROWS);
+    const note = [own?.note, answer.length > kept.length ? `Only the first ${IMPORT_MAX_ROWS} items were read.` : ""].filter(Boolean).join(" ") || undefined;
+    const theirs = toImportRows(kept, catalog);
+    if (!own) {
+      if (!theirs.length) return null;
+      const text = kept.map((l) => (l.qty != null ? `${l.source}  ${l.qty}` : l.source)).join("\n");
+      return { rows: theirs, text, note, ai: true, check: readCheck({ rows: theirs, copied: kind === "pdf" || kind === "image" ? 1 : 0 }, null) };
+    }
+    if (!theirs.length) return { rows: own.rows, text: own.text, note, ai: Boolean(own.copied), check: readCheck(own, null) };
+
+    // The AI's picks for the lines both have, checked against what this reader read on them.
+    const pairs = alignRows(own.rows, theirs);
+    const mine = resolveRows(own.rows, pairs.flatMap((p) => (p.a != null && p.b != null ? [{ ...kept[p.b], line: p.a + 1 }] : [])), catalog);
+    // The reader that knows the table goes first; for a letter or a chat, the AI.
+    const settled = own.table ? settleRows(mine, theirs, pairs, own.sum?.file) : settleRows(theirs, mine, pairs.map((p) => ({ a: p.b, b: p.a })), own.sum?.file);
+    return { rows: settled.rows, text: own.text, note, ai: true, check: readCheck({ ...own, rows: settled.rows }, settled.differs) };
   } catch (e) {
-    console.error("import: AI reader failed, the standard reader is used:", (e instanceof Error ? e.message : String(e)).slice(0, 300));
+    console.error("import: AI reader failed, the standard reader is used:", message(e));
     return null;
+  } finally {
+    clearTimeout(timer);
+    stop.abort();
   }
 }

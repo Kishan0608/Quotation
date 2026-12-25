@@ -81,6 +81,8 @@ export type SheetFrame = { heads: number[]; totals: (number | null)[]; grand: nu
 type Cols = { item: number; qty: number; wt?: number; price?: number; totalKg?: number; amount?: number; length?: number; code?: number; total?: number; loading?: number; supplier?: number; last: number; itemMore: number[] };
 
 const DATE_LINE = /^\s*(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s*(.*)$/;
+/** A container's date line or its container no. / seal line (read into the container). */
+export const isBandLine = (t: string) => DATE_LINE.test(t) || t.includes("箱号");
 const CJK_ALL = /[　-〿㐀-鿿＀-｠]/g;
 
 const text = (v: Cell): string => {
@@ -216,15 +218,17 @@ export function readLoadingSheet(rows: Cell[][]): LoadingSheet {
   if (heads.length) {
     const first = heads[0];
     const from = first.cols.last + 1;
-    const width = Math.max(0, ...rows.slice(0, first.row + 4).map((r) => r.length));
+    // The shipping line, B/L and container type start on the heading row or a row or two under it.
+    const until = Math.min(rows.length, first.row + 7, heads[1]?.row ?? Infinity);
+    const width = Math.max(0, ...rows.slice(0, until).map((r) => r.length));
     for (let c = from; c < width; c++) {
       const lines: string[] = [];
-      for (let r = 0; r < Math.min(rows.length, first.row + 4); r++) {
+      for (let r = 0; r < until; r++) {
         const t = text(cell(r, c));
         if (!t) continue;
         const u = t.toUpperCase();
         if (u.includes("SHIPPING") && u.includes("LINE")) shippingLine = t;
-        else if (u.startsWith("B/L")) blNo = t.replace(/^B\/L\s*NUMBER\s*[:：]\s*/i, "").replace(/^["\s]+|["\s]+$/g, "");
+        else if (/^B\/?L\b/.test(u)) blNo = t.replace(/^B\/?L\s*(?:NUMBER|NO\.?)?\s*[:：]\s*/i, "").replace(/^["\s]+|["\s]+$/g, "");
         else if (u.startsWith("CONTAINER TYPE")) containerType = t.replace(/^CONTAINER\s*TYPE\s*[:：]\s*/i, "").trim();
         else if (r <= first.row) lines.push(t);
       }

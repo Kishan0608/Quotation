@@ -3,7 +3,8 @@ import { describe, it } from "node:test";
 import type { PickerItem } from "@/lib/inventory/types";
 import { boxesToCandidates, type Box } from "./layout";
 import { matchCandidates, nominalBore, normalizeName, pipeSize, seamlessOf } from "./match";
-import { parseLine, parseTable } from "./parse-lines";
+import { parseLine } from "./parse-lines";
+import { parseTable } from "./tables";
 
 const item = (id: string, description: string, note: string, weight_kg: number): PickerItem => ({ id, description, note, weight_kg, unit_price: 1, stock_qty: 0, actual_weight: null });
 // Versions of the same pipe as the live inventory has them (2026-11-25).
